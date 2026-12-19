@@ -32,6 +32,46 @@ export interface GeminiFallbackOptions {
   systemPrompt: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  clientOverride?: Pick<GoogleGenAI, 'interactions'>;
+}
+
+function createFallbackTimeoutError(timeoutMs: number): Error & { code: string; status: number } {
+  const err = new Error(`Gemini fallback timed out after ${timeoutMs}ms.`) as Error & {
+    code: string;
+    status: number;
+  };
+  err.name = 'TimeoutError';
+  err.code = 'TIMEOUT';
+  err.status = 504;
+  return err;
+}
+
+export function isGeminiFallbackTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const typed = err as { name?: string; code?: string; message?: string };
+  if (typed.name === 'TimeoutError' || typed.code === 'TIMEOUT') return true;
+  if (typeof typed.message === 'string' && /timed?\s*out/i.test(typed.message)) return true;
+  return false;
+}
+
+export function isGeminiFallbackAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const typed = err as { name?: string; code?: string; message?: string; cause?: unknown };
+  if (
+    typed.name === 'AbortError' ||
+    typed.name === 'RequestAbortedError' ||
+    typed.code === 'ABORTED' ||
+    typed.code === 'CLIENT_CANCELLED'
+  ) {
+    return true;
+  }
+  if (
+    typeof typed.message === 'string' &&
+    /request aborted by client|operation was aborted/i.test(typed.message)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function buildUserPrompt(payload: AnalyzeRequestPayload, hasImage: boolean): string {
@@ -74,7 +114,7 @@ export async function executeGeminiPracticeFallback(
   payload: AnalyzeRequestPayload,
   options: GeminiFallbackOptions
 ): Promise<string> {
-  const ai = getGeminiClient();
+  const ai = options.clientOverride ?? getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured for fallback analysis.');
   }
@@ -102,9 +142,13 @@ export async function executeGeminiPracticeFallback(
       : promptText;
 
   const controller = new AbortController();
-  const timeoutMs = Math.max(2000, Math.min(20000, options.timeoutMs ?? 12000));
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const onAbort = () => controller.abort();
+  const timeoutMs = Math.max(500, Math.min(25000, Math.floor(options.timeoutMs ?? 15000)));
+  let timedOutLocally = false;
+  const timer = setTimeout(() => {
+    timedOutLocally = true;
+    controller.abort(new DOMException(`Gemini fallback timed out after ${timeoutMs}ms.`, 'TimeoutError'));
+  }, timeoutMs);
+  const onAbort = () => controller.abort(options.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
   if (options.signal) {
     options.signal.addEventListener('abort', onAbort, { once: true });
   }
@@ -129,6 +173,18 @@ export async function executeGeminiPracticeFallback(
       throw new Error('Gemini fallback returned empty output.');
     }
     return text;
+  } catch (err: unknown) {
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (timedOutLocally || isGeminiFallbackTimeoutError(err)) {
+      throw createFallbackTimeoutError(timeoutMs);
+    }
+    if (isGeminiFallbackAbortError(err)) {
+      // Upstream fetch/SDK aborted without caller cancellation; treat as a recoverable timeout.
+      throw createFallbackTimeoutError(timeoutMs);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     if (options.signal) {

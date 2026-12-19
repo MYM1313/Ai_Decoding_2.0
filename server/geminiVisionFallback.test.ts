@@ -224,3 +224,106 @@ test('analyzePracticeQuestion propagates Gemini 429 quota exhaustion as QUOTA_EX
   );
 });
 
+test('executeGeminiPracticeFallback normalizes local timeout into TimeoutError instead of RequestAbortedError', async () => {
+  const { executeGeminiPracticeFallback } = await import('./geminiVisionFallback.ts');
+
+  await assert.rejects(
+    () =>
+      executeGeminiPracticeFallback(
+        {
+          question: 'What is 3 + 4?',
+          options: ['A. 6', 'B. 7', 'C. 8', 'D. 9'],
+        },
+        {
+          systemPrompt: 'Return strict JSON.',
+          timeoutMs: 500,
+          clientOverride: {
+            interactions: {
+              create: async (_params: unknown, opts?: { signal?: AbortSignal }) => {
+                await new Promise((_resolve, reject) => {
+                  opts?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                      const err = new Error(
+                        'Request aborted by client: AbortError: This operation was aborted'
+                      );
+                      err.name = 'RequestAbortedError';
+                      reject(err);
+                    },
+                    { once: true }
+                  );
+                });
+                return { output_text: '{}' };
+              },
+            },
+          } as never,
+        }
+      ),
+    (err: { name?: string; code?: string; status?: number; message?: string }) =>
+      err.name === 'TimeoutError' &&
+      err.code === 'TIMEOUT' &&
+      err.status === 504 &&
+      !/request aborted by client/i.test(err.message ?? '')
+  );
+});
+
+test('executeGeminiPracticeFallback throws AbortError when caller signal cancels the request', async () => {
+  const { executeGeminiPracticeFallback } = await import('./geminiVisionFallback.ts');
+  const controller = new AbortController();
+
+  const promise = executeGeminiPracticeFallback(
+    {
+      question: 'What is 5 + 5?',
+    },
+    {
+      systemPrompt: 'Return strict JSON.',
+      signal: controller.signal,
+      timeoutMs: 5000,
+      clientOverride: {
+        interactions: {
+          create: async (_params: unknown, opts?: { signal?: AbortSignal }) => {
+            await new Promise((_resolve, reject) => {
+              opts?.signal?.addEventListener(
+                'abort',
+                () => {
+                  const err = new Error(
+                    'Request aborted by client: AbortError: This operation was aborted'
+                  );
+                  err.name = 'RequestAbortedError';
+                  reject(err);
+                },
+                { once: true }
+              );
+            });
+            return { output_text: '{}' };
+          },
+        },
+      } as never,
+    }
+  );
+
+  setTimeout(() => controller.abort(), 20);
+
+  await assert.rejects(
+    () => promise,
+    (err: { name?: string }) => err.name === 'AbortError'
+  );
+});
+
+test('analyzePracticeQuestion classifies SDK RequestAbortedError helpers accurately', async () => {
+  const { isGeminiFallbackAbortError, isGeminiFallbackTimeoutError } = await import(
+    './geminiVisionFallback.ts'
+  );
+
+  const sdkAbortErr = new Error(
+    'Request aborted by client: AbortError: This operation was aborted'
+  );
+  sdkAbortErr.name = 'RequestAbortedError';
+  assert.equal(isGeminiFallbackAbortError(sdkAbortErr), true);
+  assert.equal(isGeminiFallbackTimeoutError(sdkAbortErr), false);
+
+  const timeoutErr = new Error('Gemini fallback timed out after 500ms.');
+  timeoutErr.name = 'TimeoutError';
+  assert.equal(isGeminiFallbackTimeoutError(timeoutErr), true);
+  assert.equal(isGeminiFallbackAbortError(timeoutErr), false);
+});

@@ -9,7 +9,9 @@ import {
 } from './practiceVerifier.ts';
 import {
   executeGeminiPracticeFallback,
+  isGeminiFallbackAbortError,
   isGeminiFallbackConfigured,
+  isGeminiFallbackTimeoutError,
 } from './geminiVisionFallback.ts';
 
 export interface AnalyzeRequestPayload {
@@ -1808,11 +1810,12 @@ export async function analyzePracticeQuestion(
       });
     }
 
+    const fallbackTimeoutMs = Math.min(remainingBudgetMs, 20000);
     try {
       const rawJson = await fallbackFn(targetPayload, {
         systemPrompt: SYSTEM_PROMPT,
         signal: options.signal,
-        timeoutMs: Math.min(remainingBudgetMs, 15000),
+        timeoutMs: fallbackTimeoutMs,
       });
       return parseNvidiaAnalyzeResponse(
         { choices: [{ message: { content: rawJson } }] },
@@ -1840,11 +1843,20 @@ export async function analyzePracticeQuestion(
       if (isGeminiQuota) {
         throw new NvidiaServiceError('AI tokens over.', 429, 'QUOTA_EXCEEDED', 30);
       }
+      const isTimeoutOrSdkAbort =
+        isGeminiFallbackTimeoutError(geminiErr) || isGeminiFallbackAbortError(geminiErr);
       if (!isRunningUnderUnitTest(Boolean(options.fetchImpl))) {
-        console.warn('[nvidiaService] gemini_fallback_failed', {
-          hasImage: targetHasImage,
-          message: geminiErr instanceof Error ? geminiErr.message.slice(0, 180) : 'unknown',
-        });
+        if (isTimeoutOrSdkAbort) {
+          console.info('[nvidiaService] gemini_fallback_timeout', {
+            hasImage: targetHasImage,
+            timeoutMs: fallbackTimeoutMs,
+          });
+        } else {
+          console.warn('[nvidiaService] gemini_fallback_failed', {
+            hasImage: targetHasImage,
+            message: geminiErr instanceof Error ? geminiErr.message.slice(0, 180) : 'unknown',
+          });
+        }
       }
       return null;
     }
