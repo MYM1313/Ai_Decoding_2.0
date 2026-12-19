@@ -5,10 +5,12 @@ import {
   executeAnalyzePracticeRequest,
   getHealthPayload,
 } from './practiceHandler.ts';
+import { executeTtsRequest } from './ttsService.ts';
 
 export function createApiRouter() {
   const router = express.Router();
   const practiceLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+  const ttsLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 
   router.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -61,6 +63,43 @@ export function createApiRouter() {
   });
 
   router.all('/practice/analyze', (req: Request, res: Response) => {
+    res.setHeader('Allow', 'POST');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    res.status(405).json({
+      error: 'Method not allowed. Use POST.',
+      code: 'METHOD_NOT_ALLOWED',
+    });
+  });
+
+  router.post('/tts', ttsLimiter, async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    const onResClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onResClose);
+
+    try {
+      const outcome = await executeTtsRequest(req.body, abortController.signal);
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
+      if (outcome.headers) {
+        for (const [key, value] of Object.entries(outcome.headers)) {
+          res.setHeader(key, value);
+        }
+      }
+      res.status(outcome.status).json(outcome.body);
+    } finally {
+      res.off('close', onResClose);
+    }
+  });
+
+  router.all('/tts', (req: Request, res: Response) => {
     res.setHeader('Allow', 'POST');
     if (req.method === 'OPTIONS') {
       res.status(204).end();

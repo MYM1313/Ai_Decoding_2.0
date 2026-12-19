@@ -31,7 +31,7 @@ export type VoicePlaybackStatus =
 export interface VoicePlaybackState {
   status: VoicePlaybackStatus;
   supported: boolean;
-  engine: 'browser';
+  engine: 'browser' | 'gemini-tts';
   voiceAvailable: boolean;
   voiceName: string | null;
   speed: number;
@@ -92,6 +92,30 @@ export interface SpeechSynthesisLike {
   removeEventListener?: (type: string, listener: () => void) => void;
 }
 
+export interface TtsAudioAsset {
+  audioBase64: string;
+  mimeType: string;
+  voice?: string;
+}
+
+export interface TtsPlaybackHandle {
+  finished: Promise<'completed' | 'blocked' | 'cancelled'>;
+  pause: () => void;
+  resume: () => void;
+  stop: () => void;
+  setSpeed: (rate: number) => void;
+  setVolume: (volume: number, muted: boolean) => void;
+}
+
+export interface TtsPlayParams {
+  audioBase64: string;
+  mimeType: string;
+  speed: number;
+  volume: number;
+  muted: boolean;
+  onStart?: () => void;
+}
+
 interface StorageLike {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
@@ -100,6 +124,8 @@ interface StorageLike {
 interface VoiceServiceDeps {
   synth?: SpeechSynthesisLike | null;
   createUtterance?: (text: string) => SpeechSynthesisUtteranceLike;
+  fetchTtsAudio?: ((text: string, signal?: AbortSignal) => Promise<TtsAudioAsset | null>) | null;
+  createTtsPlayer?: ((params: TtsPlayParams) => TtsPlaybackHandle) | null;
   storage?: StorageLike | null;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
@@ -265,6 +291,289 @@ function savePrefs(
   }
 }
 
+function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function getAudioContextConstructor(): (typeof AudioContext) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return w.AudioContext ?? w.webkitAudioContext ?? null;
+}
+
+function hasBrowserTtsPlaybackCapability(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(getAudioContextConstructor() || typeof window.Audio === 'function');
+}
+
+async function fetchServerTtsAudio(
+  text: string,
+  signal?: AbortSignal
+): Promise<TtsAudioAsset | null> {
+  const cleanText = text.trim();
+  if (!cleanText || typeof fetch !== 'function') return null;
+
+  const response = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: cleanText, voice: 'Kore' }),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(`TTS endpoint failed with HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as Partial<TtsAudioAsset>;
+  if (!data?.audioBase64 || typeof data.audioBase64 !== 'string') {
+    throw new Error('TTS endpoint returned invalid audio payload');
+  }
+  return {
+    audioBase64: data.audioBase64,
+    mimeType: typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : 'audio/wav',
+    voice: typeof data.voice === 'string' ? data.voice : 'Kore',
+  };
+}
+
+function createWebAudioOrElementPlayer(
+  getOrCreateContext: () => AudioContext | null,
+  params: TtsPlayParams
+): TtsPlaybackHandle {
+  let currentSpeed = params.speed;
+  let currentVolume = params.volume;
+  let currentMuted = params.muted;
+  let settled = false;
+  let paused = false;
+  let cancelled = false;
+
+  let activeSource: AudioBufferSourceNode | null = null;
+  let activeGain: GainNode | null = null;
+  let decodedBuffer: AudioBuffer | null = null;
+  let playbackStartedAt = 0;
+  let pausedOffsetSec = 0;
+  let htmlAudio: HTMLAudioElement | null = null;
+
+  let resolveFinished!: (result: 'completed' | 'blocked' | 'cancelled') => void;
+  const finished = new Promise<'completed' | 'blocked' | 'cancelled'>((resolve) => {
+    resolveFinished = resolve;
+  });
+
+  const settle = (result: 'completed' | 'blocked' | 'cancelled') => {
+    if (settled) return;
+    settled = true;
+    resolveFinished(result);
+  };
+
+  const cleanupNodes = () => {
+    if (activeSource) {
+      activeSource.onended = null;
+      try {
+        activeSource.stop();
+      } catch {
+        // Ignore stop errors on already-stopped nodes
+      }
+      try {
+        activeSource.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      activeSource = null;
+    }
+    if (activeGain) {
+      try {
+        activeGain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      activeGain = null;
+    }
+    if (htmlAudio) {
+      htmlAudio.onended = null;
+      htmlAudio.onerror = null;
+      try {
+        htmlAudio.pause();
+        htmlAudio.src = '';
+      } catch {
+        // Ignore element teardown errors
+      }
+      htmlAudio = null;
+    }
+  };
+
+  const startWebAudioFromOffset = (ctx: AudioContext, buffer: AudioBuffer, offsetSec: number) => {
+    if (cancelled || settled || paused) return;
+    cleanupNodes();
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    source.playbackRate.value = currentSpeed;
+    gain.gain.value = currentMuted ? 0 : currentVolume;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+
+    playbackStartedAt = ctx.currentTime;
+    pausedOffsetSec = Math.max(0, Math.min(offsetSec, Math.max(0, buffer.duration - 0.01)));
+    activeSource = source;
+    activeGain = gain;
+
+    source.onended = () => {
+      if (activeSource !== source || paused || cancelled || settled) return;
+      cleanupNodes();
+      settle('completed');
+    };
+
+    params.onStart?.();
+    source.start(0, pausedOffsetSec);
+  };
+
+  const tryPlayViaHtmlAudio = async (): Promise<'completed' | 'blocked' | 'cancelled'> => {
+    if (cancelled || typeof window === 'undefined' || typeof window.Audio !== 'function') {
+      return cancelled ? 'cancelled' : 'blocked';
+    }
+    const audio = new window.Audio(`data:${params.mimeType};base64,${params.audioBase64}`);
+    audio.playbackRate = currentSpeed;
+    audio.volume = currentMuted ? 0 : currentVolume;
+    htmlAudio = audio;
+
+    audio.onended = () => {
+      if (htmlAudio !== audio || cancelled || settled) return;
+      cleanupNodes();
+      settle('completed');
+    };
+    audio.onerror = () => {
+      if (htmlAudio !== audio || cancelled || settled) return;
+      cleanupNodes();
+      settle('blocked');
+    };
+
+    try {
+      await audio.play();
+      if (cancelled) {
+        cleanupNodes();
+        return 'cancelled';
+      }
+      params.onStart?.();
+      return await finished;
+    } catch {
+      cleanupNodes();
+      return cancelled ? 'cancelled' : 'blocked';
+    }
+  };
+
+  void (async () => {
+    const ctx = getOrCreateContext();
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume();
+        } catch {
+          // Will inspect ctx.state below
+        }
+      }
+      if (cancelled) {
+        settle('cancelled');
+        return;
+      }
+      if (ctx.state === 'running') {
+        try {
+          const rawBuffer = decodeBase64ToArrayBuffer(params.audioBase64);
+          decodedBuffer = await ctx.decodeAudioData(rawBuffer.slice(0));
+          if (cancelled) {
+            settle('cancelled');
+            return;
+          }
+          if (!paused) {
+            startWebAudioFromOffset(ctx, decodedBuffer, 0);
+          }
+          return;
+        } catch {
+          // Fall through to HTMLAudioElement if decode fails
+        }
+      }
+    }
+
+    const fallbackOutcome = await tryPlayViaHtmlAudio();
+    settle(fallbackOutcome);
+  })();
+
+  return {
+    finished,
+    pause() {
+      if (paused || cancelled || settled) return;
+      paused = true;
+      const ctx = getOrCreateContext();
+      if (activeSource && ctx && decodedBuffer) {
+        const elapsedSec = Math.max(0, ctx.currentTime - playbackStartedAt) * currentSpeed;
+        pausedOffsetSec = Math.min(decodedBuffer.duration, pausedOffsetSec + elapsedSec);
+        cleanupNodes();
+      } else if (htmlAudio) {
+        try {
+          htmlAudio.pause();
+        } catch {
+          // Ignore pause errors
+        }
+      }
+    },
+    resume() {
+      if (!paused || cancelled || settled) return;
+      paused = false;
+      const ctx = getOrCreateContext();
+      if (ctx && decodedBuffer) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume().then(() => {
+            if (!paused && !cancelled && !settled && decodedBuffer) {
+              startWebAudioFromOffset(ctx, decodedBuffer, pausedOffsetSec);
+            }
+          });
+        } else {
+          startWebAudioFromOffset(ctx, decodedBuffer, pausedOffsetSec);
+        }
+      } else if (htmlAudio) {
+        void htmlAudio.play().catch(() => {
+          settle('blocked');
+        });
+      }
+    },
+    stop() {
+      if (cancelled || settled) return;
+      cancelled = true;
+      paused = false;
+      cleanupNodes();
+      settle('cancelled');
+    },
+    setSpeed(rate: number) {
+      currentSpeed = clampSpeed(rate);
+      const ctx = getOrCreateContext();
+      if (activeSource && ctx && decodedBuffer && !paused) {
+        const elapsedSec = Math.max(0, ctx.currentTime - playbackStartedAt) * activeSource.playbackRate.value;
+        pausedOffsetSec = Math.min(decodedBuffer.duration, pausedOffsetSec + elapsedSec);
+        playbackStartedAt = ctx.currentTime;
+        activeSource.playbackRate.value = currentSpeed;
+      }
+      if (htmlAudio) {
+        htmlAudio.playbackRate = currentSpeed;
+      }
+    },
+    setVolume(vol: number, muted: boolean) {
+      currentVolume = clampVolume(vol);
+      currentMuted = muted;
+      if (activeGain) {
+        activeGain.gain.value = currentMuted ? 0 : currentVolume;
+      }
+      if (htmlAudio) {
+        htmlAudio.volume = currentMuted ? 0 : currentVolume;
+      }
+    },
+  };
+}
+
 type VoiceFallbackStage = 'preferred' | 'local' | 'default';
 
 export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
@@ -288,9 +597,61 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const setTimer = deps.setTimeoutFn ?? setTimeout;
   const clearTimer = deps.clearTimeoutFn ?? clearTimeout;
   const cancelSettleMs = deps.cancelSettleMs ?? (deps.synth !== undefined ? 0 : 60);
-  const startWatchdogMs = deps.startWatchdogMs ?? (deps.synth !== undefined ? 0 : 1800);
+  const startWatchdogMs = deps.startWatchdogMs ?? (deps.synth !== undefined ? 0 : 950);
+
+  const fetchTtsAudio: ((text: string, signal?: AbortSignal) => Promise<TtsAudioAsset | null>) | null =
+    deps.fetchTtsAudio !== undefined
+      ? deps.fetchTtsAudio
+      : deps.synth === undefined && typeof fetch === 'function'
+        ? fetchServerTtsAudio
+        : null;
+
+  let sharedAudioContext: AudioContext | null = null;
+  let webAudioSilentPrimed = false;
+
+  const getOrCreateSharedAudioContext = (): AudioContext | null => {
+    if (sharedAudioContext) return sharedAudioContext;
+    const Ctor = getAudioContextConstructor();
+    if (!Ctor) return null;
+    try {
+      sharedAudioContext = new Ctor();
+      return sharedAudioContext;
+    } catch {
+      return null;
+    }
+  };
+
+  const tryUnlockWebAudio = () => {
+    const ctx = getOrCreateSharedAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => undefined);
+    }
+    if (ctx.state === 'running' && !webAudioSilentPrimed) {
+      webAudioSilentPrimed = true;
+      try {
+        const silentBuffer = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silentBuffer;
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch {
+        // Ignore silent primer failure
+      }
+    }
+  };
+
+  const createTtsPlayer: ((params: TtsPlayParams) => TtsPlaybackHandle) | null =
+    deps.createTtsPlayer !== undefined
+      ? deps.createTtsPlayer
+      : deps.synth === undefined && hasBrowserTtsPlaybackCapability()
+        ? (params) => createWebAudioOrElementPlayer(getOrCreateSharedAudioContext, params)
+        : null;
+
+  const ttsFallbackEnabled = Boolean(fetchTtsAudio && createTtsPlayer);
 
   const failedVoiceNames = new Set<string>();
+  const clientTtsAssetCache = new Map<string, TtsAudioAsset>();
   let currentVoice: SpeechSynthesisVoiceLike | null = null;
 
   const safeGetVoices = (): SpeechSynthesisVoiceLike[] => {
@@ -314,7 +675,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const attachUnlock =
     deps.autoUnlockListeners ?? (deps.synth === undefined && typeof window !== 'undefined');
 
-  const supported = Boolean(synth && createUtterance);
+  const synthSupported = Boolean(synth && createUtterance);
+  const supported = synthSupported || ttsFallbackEnabled;
 
   let activePlan: SpokenAnswerPlan | null = null;
   let activeResult: PracticeResultRecord | null = null;
@@ -322,6 +684,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let pauseTimerId: ReturnType<typeof setTimeout> | null = null;
   let startWatchdogTimerId: ReturnType<typeof setTimeout> | null = null;
   let activeUtterance: SpeechSynthesisUtteranceLike | null = null;
+  let activeTtsHandle: TtsPlaybackHandle | null = null;
+  let activeTtsAbort: AbortController | null = null;
+  let activeTtsSegmentAssets: TtsAudioAsset[] | null = null;
   let pausedBetweenSegments = false;
   let lastAutoSpokenKey: string | null = null;
   let lastAutoSpokenFingerprint: string | null = null;
@@ -330,6 +695,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let pendingBlockedPlayback: {
     plan: SpokenAnswerPlan;
     submissionKey: string | null;
+    preferTts?: boolean;
   } | null = null;
   let pendingVoicesRetry: {
     plan: SpokenAnswerPlan;
@@ -339,9 +705,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let state: VoicePlaybackState = {
     status: supported ? 'idle' : 'unavailable',
     supported,
-    engine: 'browser',
-    voiceAvailable: Boolean(initialVoice),
-    voiceName: initialVoice?.name ?? null,
+    engine: synthSupported ? 'browser' : 'gemini-tts',
+    voiceAvailable: Boolean(initialVoice) || ttsFallbackEnabled,
+    voiceName: initialVoice?.name ?? (ttsFallbackEnabled && !synthSupported ? 'Kore (AI Voice)' : null),
     speed: initialPrefs.speed,
     volume: initialPrefs.volume,
     muted: initialPrefs.muted,
@@ -415,15 +781,33 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     }
   };
 
+  const cancelActiveTts = () => {
+    if (activeTtsAbort) {
+      activeTtsAbort.abort();
+      activeTtsAbort = null;
+    }
+    if (activeTtsHandle) {
+      activeTtsHandle.stop();
+      activeTtsHandle = null;
+    }
+    activeTtsSegmentAssets = null;
+  };
+
   const cancelHardwareSpeech = (reason = 'reset'): boolean => {
     sessionToken += 1;
     clearScheduledPause();
     pausedBetweenSegments = false;
     const hadActiveUtterance = activeUtterance !== null;
+    const hadActiveTts = activeTtsHandle !== null || activeTtsAbort !== null;
     detachActiveUtterance();
-    if (!synth) return false;
+    cancelActiveTts();
+    if (!synth) return hadActiveTts;
     const needsCancel =
-      hadActiveUtterance || Boolean(synth.speaking) || Boolean(synth.pending) || Boolean(synth.paused);
+      hadActiveUtterance ||
+      hadActiveTts ||
+      Boolean(synth.speaking) ||
+      Boolean(synth.pending) ||
+      Boolean(synth.paused);
     if (!needsCancel) {
       return false;
     }
@@ -431,7 +815,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       'audio-playback-cancelled',
       {
         reason,
-        mode: 'synth',
+        mode: hadActiveTts ? 'gemini-tts' : 'synth',
         hadActiveUtterance,
         speaking: Boolean(synth.speaking),
         pending: Boolean(synth.pending),
@@ -439,10 +823,12 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       },
       'voice-service'
     );
-    try {
-      synth.cancel();
-    } catch {
-      // Ignore cancel errors
+    if (hadActiveUtterance || synth.speaking || synth.pending || synth.paused) {
+      try {
+        synth.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
     }
     return true;
   };
@@ -453,6 +839,250 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       synth.resume();
     } catch {
       // Ignore resume quirk
+    }
+  };
+
+  const getCachedOrFetchTtsSegment = async (
+    text: string,
+    signal: AbortSignal
+  ): Promise<TtsAudioAsset | null> => {
+    if (!fetchTtsAudio) return null;
+    const clean = text.trim();
+    const cached = clientTtsAssetCache.get(clean);
+    if (cached) return cached;
+    const fetched = await fetchTtsAudio(clean, signal);
+    if (fetched) {
+      if (clientTtsAssetCache.size >= 40) {
+        const oldestKey = clientTtsAssetCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          clientTtsAssetCache.delete(oldestKey);
+        }
+      }
+      clientTtsAssetCache.set(clean, fetched);
+    }
+    return fetched;
+  };
+
+  const playTtsSegmentAt = async (
+    index: number,
+    token: number,
+    assets: TtsAudioAsset[]
+  ): Promise<void> => {
+    if (token !== sessionToken || !activePlan || !createTtsPlayer) return;
+    const segments = activePlan.segments;
+    if (index >= segments.length || index >= assets.length) {
+      activeTtsHandle = null;
+      activeTtsSegmentAssets = null;
+      recordAudioDiagnostic(
+        'audio-playback-end',
+        { mode: 'gemini-tts', totalSegments: segments.length },
+        'voice-service'
+      );
+      emit({
+        status: 'completed',
+        currentSegmentIndex: segments.length,
+        currentPart: null,
+        errorMessage: null,
+      });
+      return;
+    }
+
+    const segment = segments[index];
+    const asset = assets[index];
+    const voiceLabel = asset.voice ? `${asset.voice} (AI Voice)` : 'Kore (AI Voice)';
+
+    emit({
+      status: 'playing',
+      engine: 'gemini-tts',
+      voiceAvailable: true,
+      voiceName: voiceLabel,
+      currentSegmentIndex: index,
+      totalSegments: segments.length,
+      currentPart: segment.part,
+      errorMessage: null,
+    });
+
+    let handleStoppedOrReplaced = false;
+    let handleRef: TtsPlaybackHandle | null = null;
+    const handle = createTtsPlayer({
+      audioBase64: asset.audioBase64,
+      mimeType: asset.mimeType,
+      speed: state.speed,
+      volume: state.volume,
+      muted: state.muted,
+      onStart: () => {
+        if (
+          token !== sessionToken ||
+          handleStoppedOrReplaced ||
+          (handleRef !== null && activeTtsHandle !== handleRef)
+        ) {
+          return;
+        }
+        audioUnlocked = true;
+        pendingBlockedPlayback = null;
+        pendingVoicesRetry = null;
+        recordAudioDiagnostic(
+          index === 0 ? 'audio-playback-start' : 'audio-playback-progress',
+          {
+            mode: 'gemini-tts',
+            segmentIndex: index,
+            totalSegments: segments.length,
+            part: segment.part,
+            voiceName: voiceLabel,
+            rate: state.speed,
+          },
+          'voice-service'
+        );
+      },
+    });
+    handleRef = handle;
+    activeTtsHandle = handle;
+
+    const outcome = await handle.finished;
+    handleStoppedOrReplaced = true;
+    if (token !== sessionToken) return;
+    if (activeTtsHandle === handle) {
+      activeTtsHandle = null;
+    }
+
+    if (outcome === 'cancelled') {
+      return;
+    }
+
+    if (outcome === 'blocked') {
+      if (activePlan) {
+        pendingBlockedPlayback = {
+          plan: activePlan,
+          submissionKey: state.submissionKey,
+          preferTts: true,
+        };
+      }
+      emit({
+        status: 'blocked',
+        engine: 'gemini-tts',
+        errorMessage: 'Tap anywhere on the page or press Play Audio to enable voice answers.',
+      });
+      return;
+    }
+
+    const nextIndex = index + 1;
+    if (nextIndex >= segments.length || nextIndex >= assets.length) {
+      activeTtsSegmentAssets = null;
+      recordAudioDiagnostic(
+        'audio-playback-end',
+        { mode: 'gemini-tts', totalSegments: segments.length },
+        'voice-service'
+      );
+      emit({
+        status: 'completed',
+        currentSegmentIndex: segments.length,
+        currentPart: null,
+        errorMessage: null,
+      });
+      return;
+    }
+
+    if (segment.pauseAfterMs > 0) {
+      const scaledPause = Math.max(
+        80,
+        Math.round(segment.pauseAfterMs / Math.max(0.75, state.speed))
+      );
+      emit({
+        currentSegmentIndex: nextIndex,
+        currentPart: segments[nextIndex].part,
+      });
+      pauseTimerId = setTimer(() => {
+        pauseTimerId = null;
+        if (token !== sessionToken) return;
+        if (state.status === 'paused') {
+          pausedBetweenSegments = true;
+          return;
+        }
+        void playTtsSegmentAt(nextIndex, token, assets);
+      }, scaledPause);
+    } else {
+      void playTtsSegmentAt(nextIndex, token, assets);
+    }
+  };
+
+  const startTtsFallbackPlayback = async (
+    startIndex: number,
+    token: number,
+    reason: string
+  ): Promise<boolean> => {
+    if (!ttsFallbackEnabled || !fetchTtsAudio || !createTtsPlayer || !activePlan) {
+      return false;
+    }
+    if (token !== sessionToken) return false;
+
+    detachActiveUtterance();
+    clearScheduledPause();
+    cancelActiveTts();
+    tryUnlockWebAudio();
+
+    const segments = activePlan.segments;
+    if (startIndex >= segments.length) return false;
+
+    recordAudioDiagnostic(
+      'audio-playback-progress',
+      {
+        mode: 'gemini-tts',
+        recovery: reason,
+        segmentIndex: startIndex,
+        totalSegments: segments.length,
+      },
+      'voice-service'
+    );
+
+    const abortCtrl = new AbortController();
+    activeTtsAbort = abortCtrl;
+
+    emit({
+      status: 'loading',
+      engine: 'gemini-tts',
+      voiceAvailable: true,
+      voiceName: 'Kore (AI Voice)',
+      currentSegmentIndex: startIndex,
+      totalSegments: segments.length,
+      currentPart: segments[startIndex]?.part ?? null,
+      questionNumber: activePlan.questionNumber,
+      optionLabel: activePlan.optionLabel,
+      answerStatement: activePlan.answerStatement,
+      errorMessage: null,
+      hasResult: true,
+    });
+
+    try {
+      const allAssets = await Promise.all(
+        segments.map((seg) => getCachedOrFetchTtsSegment(seg.text, abortCtrl.signal))
+      );
+      if (token !== sessionToken || abortCtrl.signal.aborted) {
+        return false;
+      }
+      activeTtsAbort = null;
+      const validAssets = allAssets.filter((a): a is TtsAudioAsset => Boolean(a));
+      if (validAssets.length !== segments.length) {
+        throw new Error('Missing audio output for one or more answer segments');
+      }
+      activeTtsSegmentAssets = validAssets;
+      void playTtsSegmentAt(startIndex, token, validAssets);
+      return true;
+    } catch (err: unknown) {
+      if (token !== sessionToken || abortCtrl.signal.aborted) {
+        return false;
+      }
+      activeTtsAbort = null;
+      logAudioError(
+        'GeminiTtsError',
+        err instanceof Error ? err.message : 'TTS audio fetch failed',
+        { stage: 'gemini-tts' }
+      );
+      emit({
+        status: 'error',
+        engine: 'gemini-tts',
+        errorMessage: 'Voice audio could not load right now. Tap Replay to listen.',
+      });
+      return false;
     }
   };
 
@@ -506,8 +1136,12 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     token: number,
     stage: VoiceFallbackStage = 'preferred'
   ) => {
-    if (token !== sessionToken) return;
-    if (!synth || !createUtterance || !activePlan) return;
+    if (token !== sessionToken || !activePlan) return;
+
+    if (!synth || !createUtterance) {
+      void startTtsFallbackPlayback(index, token, 'no-browser-synth');
+      return;
+    }
 
     const segments = activePlan.segments;
     if (index >= segments.length) {
@@ -518,6 +1152,13 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         currentPart: null,
         errorMessage: null,
       });
+      return;
+    }
+
+    // If browser reports zero SpeechSynthesis voices and remote Gemini TTS is enabled,
+    // use Gemini TTS immediately instead of waiting on a broken local speech daemon.
+    if (ttsFallbackEnabled && safeGetVoices().length === 0) {
+      void startTtsFallbackPlayback(index, token, 'zero-browser-voices');
       return;
     }
 
@@ -536,6 +1177,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     utterance.volume = state.muted ? 0 : state.volume;
 
     let handledTerminalEvent = false;
+    let pendingWatchdogChecks = 0;
 
     utterance.onstart = () => {
       if (token !== sessionToken || activeUtterance !== utterance) return;
@@ -558,6 +1200,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       );
       emit({
         status: 'playing',
+        engine: 'browser',
         currentSegmentIndex: index,
         totalSegments: segments.length,
         currentPart: segment.part,
@@ -645,6 +1288,10 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       });
 
       if (errCode === 'not-allowed') {
+        if (ttsFallbackEnabled) {
+          void startTtsFallbackPlayback(index, token, 'synth-not-allowed');
+          return;
+        }
         if (activePlan) {
           pendingBlockedPlayback = { plan: activePlan, submissionKey: state.submissionKey };
         }
@@ -682,6 +1329,11 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         }
       }
 
+      if (ttsFallbackEnabled) {
+        void startTtsFallbackPlayback(index, token, `synth-${errCode}`);
+        return;
+      }
+
       const remainingVoices = safeGetVoices();
       if (
         remainingVoices.length === 0 ||
@@ -716,58 +1368,76 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     activeUtterance = utterance;
     emit({
       status: 'playing',
+      engine: 'browser',
       currentSegmentIndex: index,
       totalSegments: segments.length,
       currentPart: segment.part,
       errorMessage: null,
     });
 
+    const armStartWatchdog = () => {
+      if (startWatchdogMs <= 0) return;
+      clearStartWatchdog();
+      startWatchdogTimerId = setTimer(() => {
+        startWatchdogTimerId = null;
+        if (handledTerminalEvent || token !== sessionToken || activeUtterance !== utterance) {
+          return;
+        }
+        // If the browser is actively speaking or paused, nudge resume instead of interrupting
+        if (synth.paused) {
+          ensureSynthResumed();
+          return;
+        }
+        if (synth.speaking) {
+          return;
+        }
+        // Give cold-start OS speech engines up to 2 grace checks while queued (synth.pending)
+        if (synth.pending && pendingWatchdogChecks < 2) {
+          pendingWatchdogChecks += 1;
+          armStartWatchdog();
+          return;
+        }
+        handledTerminalEvent = true;
+        detachActiveUtterance();
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore cancel error during stall recovery
+        }
+        if (ttsFallbackEnabled) {
+          void startTtsFallbackPlayback(index, token, 'synth-watchdog-stall');
+          return;
+        }
+        if (stage !== 'default') {
+          recordAudioDiagnostic(
+            'audio-playback-progress',
+            { mode: 'synth', recovery: 'start-watchdog-fallback', fromStage: stage, segmentIndex: index },
+            'voice-service'
+          );
+          scheduleNextSpeak(index, token, cancelSettleMs > 0 ? 45 : 0, 'default');
+          return;
+        }
+        if (activePlan) {
+          pendingBlockedPlayback = { plan: activePlan, submissionKey: state.submissionKey };
+        }
+        emit({
+          status: 'blocked',
+          errorMessage:
+            'Tap anywhere on the page or press Play Audio to enable voice answers.',
+        });
+      }, startWatchdogMs);
+    };
+
     try {
       ensureSynthResumed();
       synth.speak(utterance);
-      if (startWatchdogMs > 0) {
-        clearStartWatchdog();
-        startWatchdogTimerId = setTimer(() => {
-          startWatchdogTimerId = null;
-          if (handledTerminalEvent || token !== sessionToken || activeUtterance !== utterance) {
-            return;
-          }
-          // If the browser is actively speaking/paused, nudge resume instead of interrupting
-          if (synth.paused) {
-            ensureSynthResumed();
-            return;
-          }
-          if (synth.speaking) {
-            return;
-          }
-          handledTerminalEvent = true;
-          detachActiveUtterance();
-          try {
-            synth.cancel();
-          } catch {
-            // Ignore cancel error during stall recovery
-          }
-          if (stage !== 'default') {
-            recordAudioDiagnostic(
-              'audio-playback-progress',
-              { mode: 'synth', recovery: 'start-watchdog-fallback', fromStage: stage, segmentIndex: index },
-              'voice-service'
-            );
-            scheduleNextSpeak(index, token, cancelSettleMs > 0 ? 45 : 0, 'default');
-            return;
-          }
-          if (activePlan) {
-            pendingBlockedPlayback = { plan: activePlan, submissionKey: state.submissionKey };
-          }
-          emit({
-            status: 'blocked',
-            errorMessage:
-              'Tap anywhere on the page or press Play Audio to enable voice answers.',
-          });
-        }, startWatchdogMs);
-      }
+      armStartWatchdog();
     } catch {
       detachActiveUtterance();
+      if (ttsFallbackEnabled) {
+        void startTtsFallbackPlayback(index, token, 'synth-speak-threw');
+        return;
+      }
       if (stage !== 'default') {
         scheduleNextSpeak(index, token, cancelSettleMs > 0 ? 45 : 0, 'default');
         return;
@@ -782,7 +1452,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const startPlanPlayback = (
     plan: SpokenAnswerPlan,
     submissionKey: string | null,
-    options?: { skipSettleDelay?: boolean }
+    options?: { skipSettleDelay?: boolean; preferTts?: boolean }
   ): SpeakPracticeResultOutcome => {
     const didCancel = cancelHardwareSpeech('new-playback');
     pendingBlockedPlayback = null;
@@ -824,8 +1494,36 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
 
     tokensOverAnnounced = false;
     const token = sessionToken;
+
+    const webAudioReadyWithoutGesture =
+      !audioUnlocked &&
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.userActivation && !navigator.userActivation.hasBeenActive) &&
+      getOrCreateSharedAudioContext()?.state === 'running';
+
+    const shouldUseTtsDirectly =
+      ttsFallbackEnabled &&
+      (options?.preferTts ||
+        !synthSupported ||
+        safeGetVoices().length === 0 ||
+        webAudioReadyWithoutGesture);
+
+    if (shouldUseTtsDirectly) {
+      const reason = options?.preferTts
+        ? 'prefer-tts'
+        : !synthSupported
+          ? 'no-browser-synth'
+          : safeGetVoices().length === 0
+            ? 'zero-browser-voices'
+            : 'pre-gesture-web-audio';
+      emit({ submissionKey });
+      void startTtsFallbackPlayback(0, token, reason);
+      return { started: true };
+    }
+
     emit({
       status: 'playing',
+      engine: synthSupported ? 'browser' : 'gemini-tts',
       currentSegmentIndex: 0,
       totalSegments: plan.segments.length,
       currentPart: plan.segments[0]?.part ?? null,
@@ -844,8 +1542,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const handleVoicesChanged = () => {
     const picked = refreshVoiceList();
     emit({
-      voiceAvailable: Boolean(picked),
-      voiceName: picked?.name ?? null,
+      voiceAvailable: Boolean(picked) || ttsFallbackEnabled,
+      voiceName: picked?.name ?? (state.engine === 'gemini-tts' ? state.voiceName : null),
     });
     if (
       picked &&
@@ -876,7 +1574,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   };
 
   const handleUserGestureUnlock = (ev?: Event) => {
-    if (!supported || !synth || !createUtterance) return;
+    if (!supported) return;
+
+    tryUnlockWebAudio();
 
     if (isInteractiveAudioControlEvent(ev)) {
       audioUnlocked = true;
@@ -890,27 +1590,14 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       const blocked = pendingBlockedPlayback;
       pendingBlockedPlayback = null;
       audioUnlocked = true;
-      startPlanPlayback(blocked.plan, blocked.submissionKey, { skipSettleDelay: true });
+      startPlanPlayback(blocked.plan, blocked.submissionKey, {
+        skipSettleDelay: true,
+        preferTts: blocked.preferTts,
+      });
       return;
     }
 
-    if (audioUnlocked) return;
-    if (synth.speaking || synth.pending || activeUtterance) {
-      audioUnlocked = true;
-      return;
-    }
     audioUnlocked = true;
-    try {
-      const primer = createUtterance(' ');
-      primer.volume = 0;
-      primer.rate = 1;
-      primer.onstart = null;
-      primer.onend = null;
-      primer.onerror = null;
-      synth.speak(primer);
-    } catch {
-      // Ignore primer errors on restricted browsers
-    }
   };
 
   if (attachUnlock && typeof window !== 'undefined') {
@@ -974,7 +1661,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         submissionKey: submissionKey || null,
         fingerprint,
         hasResult: Boolean(result),
-        mode: 'local-synth',
+        mode: synthSupported ? 'local-synth' : 'gemini-tts',
         synthSupported: supported,
       },
       'voice-service'
@@ -996,6 +1683,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     if (trigger === 'manual') {
       failedVoiceNames.clear();
       refreshVoiceList();
+      tryUnlockWebAudio();
     }
 
     activeResult = result;
@@ -1021,7 +1709,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     if (voices.length === 0) {
       recordAudioDiagnostic(
         'audio-voice-loading',
-        { mode: 'synth', voiceCount: 0 },
+        { mode: ttsFallbackEnabled ? 'gemini-tts' : 'synth', voiceCount: 0 },
         'voice-service'
       );
     } else {
@@ -1056,6 +1744,11 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       emit({ status: 'paused' });
       return;
     }
+    if (state.engine === 'gemini-tts' && activeTtsHandle) {
+      activeTtsHandle.pause();
+      emit({ status: 'paused' });
+      return;
+    }
     try {
       synth?.pause();
     } catch {
@@ -1070,7 +1763,16 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       pausedBetweenSegments = false;
       const nextIdx = Math.min(state.currentSegmentIndex, (activePlan?.segments.length ?? 1) - 1);
       emit({ status: 'playing', errorMessage: null });
-      speakSegmentAt(nextIdx, sessionToken, 'preferred');
+      if (state.engine === 'gemini-tts' && activeTtsSegmentAssets) {
+        void playTtsSegmentAt(nextIdx, sessionToken, activeTtsSegmentAssets);
+      } else {
+        speakSegmentAt(nextIdx, sessionToken, 'preferred');
+      }
+      return;
+    }
+    if (state.engine === 'gemini-tts' && activeTtsHandle) {
+      activeTtsHandle.resume();
+      emit({ status: 'playing', errorMessage: null });
       return;
     }
     try {
@@ -1124,7 +1826,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       'voice-service'
     );
 
-    if (supported && synth && createUtterance) {
+    if (synthSupported && synth && createUtterance) {
       const token = sessionToken;
       try {
         const notice = createUtterance('AI tokens over.');
@@ -1233,7 +1935,11 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     const wasPlaying = state.status === 'playing';
     emit({ speed: nextSpeed });
     if (wasPlaying) {
-      restartCurrentSegment();
+      if (state.engine === 'gemini-tts' && activeTtsHandle) {
+        activeTtsHandle.setSpeed(nextSpeed);
+      } else {
+        restartCurrentSegment();
+      }
     }
   };
 
@@ -1248,7 +1954,11 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     const wasPlaying = state.status === 'playing';
     emit({ volume: nextVol, muted: nextMuted });
     if (wasPlaying) {
-      restartCurrentSegment();
+      if (state.engine === 'gemini-tts' && activeTtsHandle) {
+        activeTtsHandle.setVolume(nextVol, nextMuted);
+      } else {
+        restartCurrentSegment();
+      }
     }
   };
 
@@ -1263,7 +1973,11 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     const wasPlaying = state.status === 'playing';
     emit({ muted: nextMuted, volume: nextVolume });
     if (wasPlaying) {
-      restartCurrentSegment();
+      if (state.engine === 'gemini-tts' && activeTtsHandle) {
+        activeTtsHandle.setVolume(nextVolume, nextMuted);
+      } else {
+        restartCurrentSegment();
+      }
     }
   };
 

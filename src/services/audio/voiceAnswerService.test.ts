@@ -794,3 +794,201 @@ test('startWatchdogMs retries on default voice when speechSynthesis hangs silent
   assert.equal(spoken.length, 3);
   assert.equal(spoken[2].text, 'Option B.');
 });
+
+test('startWatchdogMs gives grace checks while synth.pending is true instead of falsely marking blocked', () => {
+  const spoken: SpeechSynthesisUtteranceLike[] = [];
+  const timers: Array<{ id: number; fn: () => void }> = [];
+  let nextTimerId = 1;
+  let cancelCount = 0;
+
+  const coldStartSynth: SpeechSynthesisLike = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    speak(utterance) {
+      coldStartSynth.pending = true;
+      spoken.push(utterance);
+    },
+    cancel() {
+      cancelCount += 1;
+    },
+    pause() {},
+    resume() {},
+    getVoices() {
+      return [{ name: 'Samantha', lang: 'en-US', default: true, localService: true }];
+    },
+  };
+
+  const ctrl = createVoiceAnswerController({
+    synth: coldStartSynth,
+    createUtterance: (text) => ({
+      text,
+      lang: 'en-US',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    storage: null,
+    cancelSettleMs: 0,
+    startWatchdogMs: 950,
+    setTimeoutFn: ((fn: () => void) => {
+      const id = nextTimerId++;
+      timers.push({ id, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: ((id: ReturnType<typeof setTimeout>) => {
+      const idx = timers.findIndex((t) => t.id === (id as unknown as number));
+      if (idx >= 0) timers.splice(idx, 1);
+    }) as typeof clearTimeout,
+  });
+
+  ctrl.speakPracticeAnswer(makeSampleResult(), { trigger: 'auto', submissionKey: 'cold-1' });
+  assert.equal(spoken.length, 1);
+
+  // First watchdog poll while synth.pending is true must NOT cancel or mark blocked
+  const firstTimer = timers.shift();
+  assert.ok(firstTimer);
+  firstTimer.fn();
+  assert.equal(cancelCount, 0);
+  assert.equal(ctrl.getState().status, 'playing');
+  assert.equal(timers.length, 1);
+
+  // OS finishes cold start and speaks normally
+  spoken[0].onstart?.({});
+  spoken[0].onend?.({});
+  const pauseTimer = timers.shift();
+  assert.ok(pauseTimer);
+  pauseTimer.fn();
+  assert.equal(spoken.length, 2);
+  spoken[1].onstart?.({});
+  spoken[1].onend?.({});
+  assert.equal(ctrl.getState().status, 'completed');
+});
+
+test('first-question auto-audio automatically falls back to Gemini TTS on not-allowed or zero voices without prompting manual Play', async () => {
+  const fetchedTexts: string[] = [];
+  const playedHandles: Array<{
+    resolveFinish: (v: 'completed' | 'blocked' | 'cancelled') => void;
+    paused: boolean;
+    stopped: boolean;
+    speed: number;
+    volume: number;
+    muted: boolean;
+  }> = [];
+
+  const blockedSynth: SpeechSynthesisLike = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    speak(u) {
+      u.onerror?.({ error: 'not-allowed' });
+    },
+    cancel() {},
+    pause() {},
+    resume() {},
+    getVoices() {
+      return [{ name: 'Google US English', lang: 'en-US', default: true }];
+    },
+  };
+
+  const ctrl = createVoiceAnswerController({
+    synth: blockedSynth,
+    createUtterance: (text) => ({
+      text,
+      lang: 'en-US',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    fetchTtsAudio: async (text) => {
+      fetchedTexts.push(text);
+      return {
+        audioBase64: 'UklGRg==',
+        mimeType: 'audio/wav',
+        voice: 'Kore',
+      };
+    },
+    createTtsPlayer: (params) => {
+      let resolveFinish!: (v: 'completed' | 'blocked' | 'cancelled') => void;
+      const finished = new Promise<'completed' | 'blocked' | 'cancelled'>((res) => {
+        resolveFinish = res;
+      });
+      const rec = {
+        resolveFinish,
+        paused: false,
+        stopped: false,
+        speed: params.speed,
+        volume: params.volume,
+        muted: params.muted,
+      };
+      playedHandles.push(rec);
+      params.onStart?.();
+      return {
+        finished,
+        pause: () => {
+          rec.paused = true;
+        },
+        resume: () => {
+          rec.paused = false;
+        },
+        stop: () => {
+          rec.stopped = true;
+          resolveFinish('cancelled');
+        },
+        setSpeed: (rate) => {
+          rec.speed = rate;
+        },
+        setVolume: (vol, muted) => {
+          rec.volume = vol;
+          rec.muted = muted;
+        },
+      };
+    },
+    storage: null,
+    setTimeoutFn: ((fn: () => void) => {
+      fn();
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: (() => undefined) as typeof clearTimeout,
+  });
+
+  const outcome = ctrl.speakPracticeAnswer(makeSampleResult(), {
+    trigger: 'auto',
+    submissionKey: 'tts-first-q1',
+  });
+  assert.equal(outcome.started, true);
+
+  // Allow async TTS fetch promise chain to resolve and begin playing segment 0
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(fetchedTexts, ['Option B.', 'Mitochondria.']);
+  assert.equal(ctrl.getState().engine, 'gemini-tts');
+  assert.equal(ctrl.getState().status, 'playing');
+  assert.equal(ctrl.getState().errorMessage, null);
+  assert.equal(playedHandles.length, 1);
+
+  // Live speed / volume updates during Gemini TTS playback
+  ctrl.setSpeed(1.25);
+  ctrl.setVolume(0.6);
+  assert.equal(playedHandles[0].speed, 1.25);
+  assert.equal(playedHandles[0].volume, 0.6);
+
+  // Complete segment 0 -> automatically advances to segment 1
+  playedHandles[0].resolveFinish('completed');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(playedHandles.length, 2);
+
+  // Complete segment 1 -> finishes cleanly without ever showing a Play Audio prompt
+  playedHandles[1].resolveFinish('completed');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.getState().status, 'completed');
+  assert.equal(ctrl.getState().errorMessage, null);
+});
+

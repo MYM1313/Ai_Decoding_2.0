@@ -2744,6 +2744,7 @@ export function ContinuousScanner({
   };
 
   const handleManualPickNow = () => {
+    voiceAnswerService.unlock();
     const video = videoRef.current;
     if (!video || !isVideoElementReady(video) || isAnalyzingRef.current) return;
 
@@ -2895,6 +2896,7 @@ export function ContinuousScanner({
   });
 
   const handleManualAllowCamera = useCallback(() => {
+    voiceAnswerService.unlock();
     setPermissionDismissedInSession(false);
     // Call getUserMedia synchronously inside the user gesture with minimal standard constraints
     // so browsers that allow re-prompting on click open the native dialog immediately.
