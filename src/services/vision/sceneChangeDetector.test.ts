@@ -269,3 +269,37 @@ test('shouldAutoTriggerScan fires strictly once per question and blocks wait-mot
   );
 });
 
+test('SceneChangeDetector.revertCapture re-arms Q2 after cooldown or failed scan without unlocking Q1', () => {
+  const detector = new SceneChangeDetector({ requiredStableSamples: 1, changeThreshold: 0.06 });
+  const q1 = buildSignatureFromGrayscale(makePattern(17));
+  const q2 = buildSignatureFromGrayscale(makePattern(97));
+
+  // Q1 answered and locked
+  detector.markCaptured(q1);
+  assert.equal(detector.evaluateFrame(q1, false).action, 'hold');
+
+  // Q2 appears and triggers auto-pick (detector temporarily marks Q2 captured)
+  assert.equal(detector.evaluateFrame(q2, false).reason, 'scene-changing');
+  const firstPick = detector.evaluateFrame(q2, false);
+  assert.equal(firstPick.action, 'auto-pick');
+  assert.equal(detector.currentState, 'locked');
+
+  // Cooldown or transient error occurs on Q2 -> revert back to Q1
+  detector.revertCapture(q1);
+
+  // While cooldown holds (isAnalyzing/coolingDown = true), detector waits without locking Q2
+  assert.equal(detector.evaluateFrame(q2, true).action, 'hold');
+
+  // As soon as cooldown clears, Q2 auto-picks again automatically!
+  assert.equal(detector.evaluateFrame(q2, false).reason, 'scene-changing');
+  const retryPick = detector.evaluateFrame(q2, false);
+  assert.equal(retryPick.action, 'auto-pick');
+  assert.equal(retryPick.reason, 'question-changed');
+  assert.equal(detector.currentState, 'locked');
+
+  // Reverting with null resets to waiting-initial cleanly
+  detector.revertCapture(null);
+  assert.equal(detector.currentState, 'waiting-initial');
+});
+
+

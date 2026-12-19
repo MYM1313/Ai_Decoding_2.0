@@ -1007,3 +1007,60 @@ test('first-question auto-audio automatically falls back to Gemini TTS on not-al
   assert.equal(ctrl.getState().errorMessage, null);
 });
 
+test('explicit unlock() without event flushes blocked Q1 playback and sets unlocked=true immediately', () => {
+  const spoken: SpeechSynthesisUtteranceLike[] = [];
+  const blockedFirstSynth: SpeechSynthesisLike = {
+    speaking: false,
+    paused: false,
+    pending: false,
+    speak(u) {
+      spoken.push(u);
+      if (spoken.length === 1) {
+        u.onerror?.({ error: 'not-allowed' });
+      } else {
+        u.onstart?.({});
+      }
+    },
+    cancel() {},
+    pause() {},
+    resume() {},
+    getVoices() {
+      return [{ name: 'Samantha', lang: 'en-US', default: true, localService: true }];
+    },
+  };
+
+  const ctrl = createVoiceAnswerController({
+    synth: blockedFirstSynth,
+    createUtterance: (text) => ({
+      text,
+      lang: 'en-US',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    storage: null,
+    cancelSettleMs: 0,
+    startWatchdogMs: 0,
+    setTimeoutFn: ((fn: () => void) => {
+      fn();
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: (() => undefined) as typeof clearTimeout,
+  });
+
+  ctrl.speakPracticeAnswer(makeSampleResult(), { trigger: 'auto', submissionKey: 'q1-blocked' });
+  assert.equal(ctrl.getState().status, 'blocked');
+  assert.equal(ctrl.getState().unlocked, false);
+
+  // Clicking "Allow Audio" / "Resume Audio" calls unlock() with no event argument
+  ctrl.unlock();
+  assert.equal(ctrl.getState().unlocked, true);
+  assert.equal(ctrl.getState().status, 'playing');
+  assert.equal(spoken.length, 2);
+});
+
+

@@ -282,6 +282,18 @@ export class SceneChangeDetector {
     this.changingSamples = 0;
   }
 
+  revertCapture(previousSignature: FrameThumbSignature | null): void {
+    if (previousSignature && !previousSignature.isBlank) {
+      this.capturedSignature = previousSignature;
+      this.previousSignature = null;
+      this.state = 'locked';
+      this.stableSamples = 0;
+      this.changingSamples = 0;
+      return;
+    }
+    this.reset();
+  }
+
   evaluateFrame(
     current: FrameThumbSignature,
     isAnalyzing: boolean

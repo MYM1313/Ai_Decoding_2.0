@@ -634,42 +634,36 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   const tryUnlockWebAudio = (): 'running' | 'suspended' | 'interrupted' | 'closed' | 'unknown' => {
     const ctx = getOrCreateSharedAudioContext();
     if (!ctx) return 'unknown';
+    const primeSilentBuffer = () => {
+      if (webAudioSilentPrimed) return;
+      webAudioSilentPrimed = true;
+      try {
+        const silentBuffer = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silentBuffer;
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch {
+        webAudioSilentPrimed = false;
+      }
+    };
     if (ctx.state === 'suspended') {
+      // iOS WebKit and strict mobile Chromium require starting a silent buffer
+      // synchronously within the gesture call stack before resume() resolves.
+      primeSilentBuffer();
       void ctx.resume().then(() => {
         if (ctx.state === 'running') {
           audioUnlocked = true;
           if (!state.unlocked) {
             emit({ unlocked: true });
           }
-          if (!webAudioSilentPrimed) {
-            webAudioSilentPrimed = true;
-            try {
-              const silentBuffer = ctx.createBuffer(1, 1, 22050);
-              const src = ctx.createBufferSource();
-              src.buffer = silentBuffer;
-              src.connect(ctx.destination);
-              src.start(0);
-            } catch {
-              // Ignore silent primer failure
-            }
-          }
+          primeSilentBuffer();
         }
       }).catch(() => undefined);
     }
     if (ctx.state === 'running') {
       audioUnlocked = true;
-      if (!webAudioSilentPrimed) {
-        webAudioSilentPrimed = true;
-        try {
-          const silentBuffer = ctx.createBuffer(1, 1, 22050);
-          const src = ctx.createBufferSource();
-          src.buffer = silentBuffer;
-          src.connect(ctx.destination);
-          src.start(0);
-        } catch {
-          // Ignore silent primer failure
-        }
-      }
+      primeSilentBuffer();
     }
     return ctx.state as 'running' | 'suspended' | 'interrupted' | 'closed';
   };
@@ -784,6 +778,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let lastAutoSpokenFingerprint: string | null = null;
   let tokensOverAnnounced = false;
   let audioUnlocked = false;
+  let synthPrimedInGesture = false;
   let pendingBlockedPlayback: {
     plan: SpokenAnswerPlan;
     submissionKey: string | null;
@@ -1594,18 +1589,25 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     tokensOverAnnounced = false;
     const token = sessionToken;
 
+    const webAudioContextRunning = getOrCreateSharedAudioContext()?.state === 'running';
     const webAudioReadyWithoutGesture =
       !audioUnlocked &&
       typeof navigator !== 'undefined' &&
       Boolean(navigator.userActivation && !navigator.userActivation.hasBeenActive) &&
-      getOrCreateSharedAudioContext()?.state === 'running';
+      webAudioContextRunning;
+    const preferUnlockedWebAudioOverUnprimedSynth =
+      ttsFallbackEnabled &&
+      webAudioContextRunning &&
+      !synthPrimedInGesture &&
+      deps.synth === undefined;
 
     const shouldUseTtsDirectly =
       ttsFallbackEnabled &&
       (options?.preferTts ||
         !synthSupported ||
         safeGetVoices().length === 0 ||
-        webAudioReadyWithoutGesture);
+        webAudioReadyWithoutGesture ||
+        preferUnlockedWebAudioOverUnprimedSynth);
 
     if (shouldUseTtsDirectly) {
       const reason = options?.preferTts
@@ -1614,7 +1616,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
           ? 'no-browser-synth'
           : safeGetVoices().length === 0
             ? 'zero-browser-voices'
-            : 'pre-gesture-web-audio';
+            : webAudioReadyWithoutGesture
+              ? 'pre-gesture-web-audio'
+              : 'unlocked-web-audio-preferred';
       emit({ submissionKey });
       void startTtsFallbackPlayback(0, token, reason);
       return { started: true };
@@ -1674,21 +1678,42 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     );
   };
 
+  const tryPrimeSpeechSynthesis = () => {
+    if (
+      synthPrimedInGesture ||
+      !synthSupported ||
+      !synth ||
+      !createUtterance ||
+      !attachUnlock ||
+      activeUtterance ||
+      activeTtsHandle ||
+      state.status === 'playing'
+    ) {
+      return;
+    }
+    try {
+      const primer = createUtterance(' ');
+      primer.volume = 0;
+      primer.rate = 1;
+      primer.lang = 'en-US';
+      synth.speak(primer);
+      synthPrimedInGesture = true;
+    } catch {
+      // Ignore primer failure — Gemini TTS Web Audio path handles playback automatically
+    }
+  };
+
   const handleUserGestureUnlock = (ev?: Event) => {
     if (!supported) return;
 
-    if (isInteractiveAudioControlEvent(ev)) {
-      if (!ev) {
-        tryUnlockWebAudio();
-        audioUnlocked = true;
-        if (!state.unlocked) {
-          emit({ unlocked: true });
-        }
-      }
+    // Ignore passive capture events on audio control / permission buttons so React
+    // onClick handlers run before any state emission unmounts or alters the button.
+    if (ev && isInteractiveAudioControlEvent(ev)) {
       return;
     }
 
     const ctxState = tryUnlockWebAudio();
+    tryPrimeSpeechSynthesis();
 
     refreshVoiceList();
     ensureSynthResumed();
@@ -1708,7 +1733,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     }
 
     audioUnlocked = true;
-    if (!state.unlocked && (ctxState === 'running' || ctxState === 'unknown' || ev)) {
+    if (!state.unlocked && (!ev || ctxState === 'running' || ctxState === 'unknown')) {
       emit({ unlocked: true });
     }
   };
