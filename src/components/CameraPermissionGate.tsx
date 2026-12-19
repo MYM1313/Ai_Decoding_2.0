@@ -169,7 +169,7 @@ export function CameraPermissionGate({
           <button
             type="button"
             onClick={onAllowCamera}
-            disabled={isRequesting && !isDenied}
+            disabled={isRequesting && isDenied}
             className={`w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-colors shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-70 ${
               isDenied
                 ? isEmbeddedIframe

@@ -301,8 +301,12 @@ test('isEmbeddedInIframe and detectBrowserPermissionProfile classify browser env
   assert.equal(isInstantPermissionSuppression(1200), false);
 });
 
-test('shouldShowForcePermissionPopup respects dismissedInSession so users are never trapped', async () => {
-  const { shouldShowForcePermissionPopup } = await import('./cameraPermission');
+test('shouldShowForcePermissionPopup respects dismissedInSession and suppresses flash during initial Permissions API check', async () => {
+  const {
+    computeTransientCameraRetryDelayMs,
+    shouldRetryTransientCameraError,
+    shouldShowForcePermissionPopup,
+  } = await import('./cameraPermission');
   assert.equal(
     shouldShowForcePermissionPopup({
       autoStartCamera: true,
@@ -313,6 +317,44 @@ test('shouldShowForcePermissionPopup respects dismissedInSession so users are ne
     }),
     false
   );
+
+  assert.equal(
+    shouldShowForcePermissionPopup({
+      autoStartCamera: true,
+      cameraState: 'starting',
+      permissionState: 'prompt',
+      permissionGrantedInSession: false,
+      isPermissionCheckingInitial: true,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldRetryTransientCameraError({
+      errorState: 'in-use',
+      retryCount: 0,
+      permissionState: 'granted',
+    }),
+    true
+  );
+  assert.equal(
+    shouldRetryTransientCameraError({
+      errorState: 'in-use',
+      retryCount: 2,
+      permissionState: 'granted',
+    }),
+    false
+  );
+  assert.equal(
+    shouldRetryTransientCameraError({
+      errorState: 'permission-denied',
+      retryCount: 0,
+      permissionState: 'denied',
+    }),
+    false
+  );
+  assert.equal(computeTransientCameraRetryDelayMs(0), 350);
+  assert.equal(computeTransientCameraRetryDelayMs(1), 700);
 });
 
 

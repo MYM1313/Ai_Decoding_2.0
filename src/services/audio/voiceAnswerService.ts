@@ -46,6 +46,7 @@ export interface VoicePlaybackState {
   submissionKey: string | null;
   errorMessage: string | null;
   hasResult: boolean;
+  unlocked: boolean;
 }
 
 export interface SpeakPracticeOptions {
@@ -614,31 +615,122 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     const Ctor = getAudioContextConstructor();
     if (!Ctor) return null;
     try {
-      sharedAudioContext = new Ctor();
+      const ctx = new Ctor();
+      ctx.addEventListener?.('statechange', () => {
+        if (ctx.state === 'running') {
+          audioUnlocked = true;
+          if (!state.unlocked) {
+            emit({ unlocked: true });
+          }
+        }
+      });
+      sharedAudioContext = ctx;
       return sharedAudioContext;
     } catch {
       return null;
     }
   };
 
-  const tryUnlockWebAudio = () => {
+  const tryUnlockWebAudio = (): 'running' | 'suspended' | 'interrupted' | 'closed' | 'unknown' => {
     const ctx = getOrCreateSharedAudioContext();
-    if (!ctx) return;
+    if (!ctx) return 'unknown';
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => undefined);
+      void ctx.resume().then(() => {
+        if (ctx.state === 'running') {
+          audioUnlocked = true;
+          if (!state.unlocked) {
+            emit({ unlocked: true });
+          }
+          if (!webAudioSilentPrimed) {
+            webAudioSilentPrimed = true;
+            try {
+              const silentBuffer = ctx.createBuffer(1, 1, 22050);
+              const src = ctx.createBufferSource();
+              src.buffer = silentBuffer;
+              src.connect(ctx.destination);
+              src.start(0);
+            } catch {
+              // Ignore silent primer failure
+            }
+          }
+        }
+      }).catch(() => undefined);
     }
-    if (ctx.state === 'running' && !webAudioSilentPrimed) {
-      webAudioSilentPrimed = true;
-      try {
-        const silentBuffer = ctx.createBuffer(1, 1, 22050);
-        const src = ctx.createBufferSource();
-        src.buffer = silentBuffer;
-        src.connect(ctx.destination);
-        src.start(0);
-      } catch {
-        // Ignore silent primer failure
+    if (ctx.state === 'running') {
+      audioUnlocked = true;
+      if (!webAudioSilentPrimed) {
+        webAudioSilentPrimed = true;
+        try {
+          const silentBuffer = ctx.createBuffer(1, 1, 22050);
+          const src = ctx.createBufferSource();
+          src.buffer = silentBuffer;
+          src.connect(ctx.destination);
+          src.start(0);
+        } catch {
+          // Ignore silent primer failure
+        }
       }
     }
+    return ctx.state as 'running' | 'suspended' | 'interrupted' | 'closed';
+  };
+
+  const probeAudioContextState = async (): Promise<
+    'running' | 'suspended' | 'interrupted' | 'closed' | 'unknown'
+  > => {
+    const ctx = getOrCreateSharedAudioContext();
+    if (!ctx) return 'unknown';
+    if (ctx.state === 'running') {
+      audioUnlocked = true;
+      if (!state.unlocked) {
+        emit({ unlocked: true });
+      }
+      return 'running';
+    }
+    if (ctx.state === 'suspended') {
+      try {
+        void ctx.resume().catch(() => undefined);
+      } catch {
+        // Ignore resume errors in strict autoplay browsers
+      }
+    }
+    // Chromium starts AudioContext briefly in 'suspended' for ~5-20ms while the audio
+    // thread spins up even when autoplay IS allowed. Wait briefly for statechange.
+    await new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        ctx.removeEventListener?.('statechange', onState);
+        if (timer !== null) {
+          clearTimer(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      const onState = () => {
+        if (ctx.state === 'running') {
+          finish();
+        }
+      };
+      timer = setTimer(finish, 75);
+      ctx.addEventListener?.('statechange', onState);
+      if (ctx.state === 'running') {
+        finish();
+      }
+    });
+    const settledState = ctx.state as
+      | 'running'
+      | 'suspended'
+      | 'interrupted'
+      | 'closed';
+    if (settledState === 'running') {
+      audioUnlocked = true;
+      if (!state.unlocked) {
+        emit({ unlocked: true });
+      }
+    }
+    return settledState;
   };
 
   const createTtsPlayer: ((params: TtsPlayParams) => TtsPlaybackHandle) | null =
@@ -722,6 +814,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       ? null
       : 'Speech playback is unavailable in this browser. Written answers remain visible below.',
     hasResult: false,
+    unlocked: false,
   };
 
   const listeners = new Set<(next: VoicePlaybackState) => void>();
@@ -919,6 +1012,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
           return;
         }
         audioUnlocked = true;
+        if (!state.unlocked) {
+          emit({ unlocked: true });
+        }
         pendingBlockedPlayback = null;
         pendingVoicesRetry = null;
         recordAudioDiagnostic(
@@ -1183,6 +1279,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       if (token !== sessionToken || activeUtterance !== utterance) return;
       clearStartWatchdog();
       audioUnlocked = true;
+      if (!state.unlocked) {
+        emit({ unlocked: true });
+      }
       pendingBlockedPlayback = null;
       pendingVoicesRetry = null;
       recordAudioDiagnostic(
@@ -1569,19 +1668,27 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     const target = ev?.target;
     if (!target || typeof (target as Element).closest !== 'function') return false;
     return Boolean(
-      (target as Element).closest('[data-audio-control="true"], [data-testid^="voice-"]')
+      (target as Element).closest(
+        '[data-audio-control="true"], [data-audio-permission-control="true"], [data-testid^="voice-"]'
+      )
     );
   };
 
   const handleUserGestureUnlock = (ev?: Event) => {
     if (!supported) return;
 
-    tryUnlockWebAudio();
-
     if (isInteractiveAudioControlEvent(ev)) {
-      audioUnlocked = true;
+      if (!ev) {
+        tryUnlockWebAudio();
+        audioUnlocked = true;
+        if (!state.unlocked) {
+          emit({ unlocked: true });
+        }
+      }
       return;
     }
+
+    const ctxState = tryUnlockWebAudio();
 
     refreshVoiceList();
     ensureSynthResumed();
@@ -1590,6 +1697,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       const blocked = pendingBlockedPlayback;
       pendingBlockedPlayback = null;
       audioUnlocked = true;
+      if (!state.unlocked) {
+        emit({ unlocked: true });
+      }
       startPlanPlayback(blocked.plan, blocked.submissionKey, {
         skipSettleDelay: true,
         preferTts: blocked.preferTts,
@@ -1598,6 +1708,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     }
 
     audioUnlocked = true;
+    if (!state.unlocked && (ctxState === 'running' || ctxState === 'unknown' || ev)) {
+      emit({ unlocked: true });
+    }
   };
 
   if (attachUnlock && typeof window !== 'undefined') {
@@ -2020,6 +2133,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     syncPreviewOnly,
     speakPracticeAnswer,
     unlock: handleUserGestureUnlock,
+    probeAudioContextState,
     pause,
     resume,
     stop,

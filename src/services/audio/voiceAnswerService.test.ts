@@ -247,6 +247,7 @@ test('unsupported SpeechSynthesis degrades gracefully to unavailable status', ()
 
   assert.equal(ctrl.getState().supported, false);
   assert.equal(ctrl.getState().status, 'unavailable');
+  assert.equal(ctrl.getState().unlocked, false);
   const outcome = ctrl.speakPracticeAnswer(makeSampleResult(), {
     trigger: 'auto',
     submissionKey: 'sub-unsup',
@@ -254,6 +255,20 @@ test('unsupported SpeechSynthesis degrades gracefully to unavailable status', ()
   assert.equal(outcome.started, false);
   assert.equal(outcome.reason, 'unsupported');
   assert.equal(ctrl.getState().hasResult, true);
+});
+
+test('unlock updates unlocked state immediately for upfront audio permission listeners', () => {
+  const fake = makeFakeSynth();
+  const ctrl = createVoiceAnswerController({
+    synth: fake.synth,
+    createUtterance: fake.createUtterance,
+    storage: null,
+    autoUnlockListeners: false,
+  });
+
+  assert.equal(ctrl.getState().unlocked, false);
+  ctrl.unlock();
+  assert.equal(ctrl.getState().unlocked, true);
 });
 
 test('selectPreferredEnglishVoice strongly prefers local on-device voices over remote cloud voices', () => {

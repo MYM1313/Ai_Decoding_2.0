@@ -441,6 +441,7 @@ export function shouldShowForcePermissionPopup(params: {
   permissionGrantedInSession: boolean;
   permissionHint?: CameraPermissionState | null;
   dismissedInSession?: boolean;
+  isPermissionCheckingInitial?: boolean;
 }): boolean {
   if (!params.autoStartCamera || params.dismissedInSession) {
     return false;
@@ -466,8 +467,38 @@ export function shouldShowForcePermissionPopup(params: {
   if (params.cameraState === 'starting' && params.permissionHint === 'granted') {
     return false;
   }
+  // Wait for initial async Permissions API check (~2ms) before deciding to show the startup prompt.
+  if (params.cameraState === 'starting' && params.isPermissionCheckingInitial) {
+    return false;
+  }
   // While waiting on an ungranted prompt on startup, surface the popup immediately alongside the native prompt.
   return params.cameraState === 'starting' && params.permissionState !== 'unsupported';
+}
+
+/**
+ * Mobile browsers often take 150-500ms after page refresh to release the hardware camera sensor
+ * from the previous page. Auto-retry brief NotReadableError/AbortError glitches before failing.
+ */
+export function shouldRetryTransientCameraError(params: {
+  errorState: CameraInitErrorState;
+  retryCount: number;
+  maxRetries?: number;
+  permissionState: CameraPermissionState;
+  permissionHint?: CameraPermissionState | null;
+}): boolean {
+  const maxRetries = params.maxRetries ?? 2;
+  if (params.errorState !== 'in-use' || params.retryCount >= maxRetries) {
+    return false;
+  }
+  return (
+    params.permissionState === 'granted' ||
+    params.permissionHint === 'granted' ||
+    params.permissionState === 'prompt'
+  );
+}
+
+export function computeTransientCameraRetryDelayMs(retryCount: number): number {
+  return retryCount <= 0 ? 350 : 700;
 }
 
 /**

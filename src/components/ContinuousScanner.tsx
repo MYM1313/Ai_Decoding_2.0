@@ -77,6 +77,7 @@ import {
 } from '../services/vision/autoCameraOptimizer';
 import {
   classifyCameraInitializationError,
+  computeTransientCameraRetryDelayMs,
   isEmbeddedInIframe,
   isInstantPermissionSuppression,
   queryCameraPermissionStatus,
@@ -84,6 +85,7 @@ import {
   resolveCameraStartingCopy,
   saveCameraPermissionHint,
   shouldRequestNewCameraStream,
+  shouldRetryTransientCameraError,
   shouldShowForcePermissionPopup,
   type CameraPermissionState,
 } from '../services/vision/cameraPermission';
@@ -147,6 +149,11 @@ interface ContinuousScannerProps {
   onUsageUpdate: (next: UsageStats) => void;
   onScanRegionChange: (region: ScanRegion) => void;
   onDiagnosticsChange?: (patch: Partial<PipelineDiagnostics>) => void;
+  onCameraPermissionStatus?: (info: {
+    resolved: boolean;
+    gateOpen: boolean;
+    cameraState: CameraHardwareState;
+  }) => void;
   onExit: () => void;
 }
 
@@ -215,6 +222,7 @@ export function ContinuousScanner({
   onUsageUpdate,
   onScanRegionChange,
   onDiagnosticsChange,
+  onCameraPermissionStatus,
   onExit,
 }: ContinuousScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -288,9 +296,14 @@ export function ContinuousScanner({
   const [permissionAttemptCount, setPermissionAttemptCount] = useState(0);
   const [permissionPulseKey, setPermissionPulseKey] = useState(0);
   const [isPermissionChecking, setIsPermissionChecking] = useState(false);
+  const [isPermissionCheckingInitial, setIsPermissionCheckingInitial] = useState<boolean>(
+    () => Boolean(autoStartCamera && permissionHintRef.current !== 'granted')
+  );
   const [popupSuppressedByBrowser, setPopupSuppressedByBrowser] = useState(false);
   const [permissionDismissedInSession, setPermissionDismissedInSession] = useState(false);
   const [lastPermissionCheckText, setLastPermissionCheckText] = useState<string | null>(null);
+  const transientRetryCountRef = useRef(0);
+  const transientRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isLandscapeViewport, setIsLandscapeViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth > window.innerHeight : false
@@ -1918,6 +1931,11 @@ export function ContinuousScanner({
           }
 
           const resolution = `${video.videoWidth}x${video.videoHeight}`;
+          transientRetryCountRef.current = 0;
+          if (transientRetryTimerRef.current) {
+            clearTimeout(transientRetryTimerRef.current);
+            transientRetryTimerRef.current = null;
+          }
           permissionGrantedSessionRef.current = true;
           permissionStateRef.current = 'granted';
           permissionHintRef.current = 'granted';
@@ -1926,6 +1944,7 @@ export function ContinuousScanner({
           setPermissionAttemptCount(0);
           setPopupSuppressedByBrowser(false);
           setPermissionDismissedInSession(false);
+          setIsPermissionCheckingInitial(false);
           setLastPermissionCheckText(null);
           setIsPermissionChecking(false);
           setCameraSettingsSteps([]);
@@ -1967,6 +1986,33 @@ export function ContinuousScanner({
           const resolved = classifyCameraInitializationError(err, {
             isSecureContext: typeof window !== 'undefined' ? window.isSecureContext !== false : true,
           });
+          setIsPermissionCheckingInitial(false);
+
+          if (
+            shouldRetryTransientCameraError({
+              errorState: resolved.state,
+              retryCount: transientRetryCountRef.current,
+              permissionState: permissionStateRef.current,
+              permissionHint: permissionHintRef.current,
+            })
+          ) {
+            const delayMs = computeTransientCameraRetryDelayMs(transientRetryCountRef.current);
+            transientRetryCountRef.current += 1;
+            setCameraState('starting');
+            updateDiag({ cameraState: 'starting', videoResolution: 'none' });
+            onStatusChange('camera-starting', 'Reconnecting camera after page reload...');
+            if (transientRetryTimerRef.current) {
+              clearTimeout(transientRetryTimerRef.current);
+            }
+            transientRetryTimerRef.current = setTimeout(() => {
+              transientRetryTimerRef.current = null;
+              if (mountedRef.current) {
+                void startCameraStream({ silentRetry: true });
+              }
+            }, delayMs);
+            return;
+          }
+
           if (resolved.state === 'permission-denied') {
             permissionGrantedSessionRef.current = false;
             permissionStateRef.current = 'denied';
@@ -2249,68 +2295,81 @@ export function ContinuousScanner({
   // Lifecycle: immediate camera permission & auto-start, permission-change watcher, visibility pause, cleanup
   useEffect(() => {
     mountedRef.current = true;
+    let bootTimerId: ReturnType<typeof setTimeout> | null = null;
     let activePermStatus: { removeEventListener?: (t: 'change', fn: () => void) => void; onchange?: unknown } | null = null;
     let handlePermChange: (() => void) | null = null;
 
     if (autoStartCamera) {
       setCameraState('starting');
-      // Request camera immediately with zero delays, loading gates, or extra steps
-      void startCameraStream();
-
-      // Non-blocking Permissions API check to tailor UI copy & react if user allows/blocks in settings
-      void queryCameraPermissionStatus().then(({ state, statusObj }) => {
+      // Defer 0ms so React StrictMode's simulated unmount/remount cancels the duplicate mount cleanly
+      // without issuing two simultaneous getUserMedia requests.
+      bootTimerId = setTimeout(() => {
+        bootTimerId = null;
         if (!mountedRef.current) return;
-        permissionStateRef.current = state;
-        setPermissionState(state);
-        if (state === 'granted') {
-          permissionGrantedSessionRef.current = true;
-          permissionHintRef.current = 'granted';
-          saveCameraPermissionHint('granted');
-        } else if (state === 'denied') {
-          permissionGrantedSessionRef.current = false;
-          permissionHintRef.current = 'denied';
-          saveCameraPermissionHint('denied');
-        }
-        if (statusObj && typeof statusObj.addEventListener === 'function') {
-          handlePermChange = () => {
-            if (!mountedRef.current) return;
-            const updated =
-              statusObj.state === 'granted' ||
-              statusObj.state === 'denied' ||
-              statusObj.state === 'prompt'
-                ? statusObj.state
-                : 'unsupported';
-            permissionStateRef.current = updated;
-            permissionHintRef.current = updated;
-            saveCameraPermissionHint(updated);
-            setPermissionState(updated);
-            if (updated === 'granted') {
-              permissionGrantedSessionRef.current = true;
-              setPermissionAttemptCount(0);
-              setPopupSuppressedByBrowser(false);
-              setPermissionDismissedInSession(false);
-              setLastPermissionCheckText(null);
-              if (!streamRef.current && !inFlightAcquireRef.current) {
-                void startCameraStream();
+
+        void (async () => {
+          const { state, statusObj } = await queryCameraPermissionStatus();
+          if (!mountedRef.current) return;
+
+          permissionStateRef.current = state;
+          setPermissionState(state);
+          if (state === 'granted') {
+            permissionGrantedSessionRef.current = true;
+            permissionHintRef.current = 'granted';
+            saveCameraPermissionHint('granted');
+          } else if (state === 'denied') {
+            permissionGrantedSessionRef.current = false;
+            permissionHintRef.current = 'denied';
+            saveCameraPermissionHint('denied');
+          }
+          setIsPermissionCheckingInitial(false);
+
+          if (statusObj && typeof statusObj.addEventListener === 'function') {
+            handlePermChange = () => {
+              if (!mountedRef.current) return;
+              const updated =
+                statusObj.state === 'granted' ||
+                statusObj.state === 'denied' ||
+                statusObj.state === 'prompt'
+                  ? statusObj.state
+                  : 'unsupported';
+              permissionStateRef.current = updated;
+              permissionHintRef.current = updated;
+              saveCameraPermissionHint(updated);
+              setPermissionState(updated);
+              if (updated === 'granted') {
+                permissionGrantedSessionRef.current = true;
+                setPermissionAttemptCount(0);
+                setPopupSuppressedByBrowser(false);
+                setPermissionDismissedInSession(false);
+                setLastPermissionCheckText(null);
+                if (!streamRef.current && !inFlightAcquireRef.current) {
+                  void startCameraStream();
+                }
+              } else if (updated === 'denied') {
+                permissionGrantedSessionRef.current = false;
+                stopTracks();
+                const deniedRes = classifyCameraInitializationError({ name: 'NotAllowedError' });
+                setCameraState('permission-denied');
+                setCameraError(deniedRes.message);
+                setCameraSettingsSteps(deniedRes.settingsSteps);
+                setPermissionAttemptCount((prev) => prev + 1);
+                setPermissionPulseKey((prev) => prev + 1);
+                updateDiag({ cameraState: 'permission-denied', videoResolution: 'none' });
+                onStatusChange('error', 'Camera permission blocked — allow camera access to continue');
               }
-            } else if (updated === 'denied') {
-              permissionGrantedSessionRef.current = false;
-              stopTracks();
-              const deniedRes = classifyCameraInitializationError({ name: 'NotAllowedError' });
-              setCameraState('permission-denied');
-              setCameraError(deniedRes.message);
-              setCameraSettingsSteps(deniedRes.settingsSteps);
-              setPermissionAttemptCount((prev) => prev + 1);
-              setPermissionPulseKey((prev) => prev + 1);
-              updateDiag({ cameraState: 'permission-denied', videoResolution: 'none' });
-              onStatusChange('error', 'Camera permission blocked — allow camera access to continue');
-            }
-          };
-          statusObj.addEventListener('change', handlePermChange);
-          activePermStatus = statusObj;
-        }
-      });
+            };
+            statusObj.addEventListener('change', handlePermChange);
+            activePermStatus = statusObj;
+          }
+
+          if (mountedRef.current) {
+            void startCameraStream();
+          }
+        })();
+      }, 0);
     } else {
+      setIsPermissionCheckingInitial(false);
       setCameraState('stopped');
       setCameraError('Camera ready. Tap Start Camera to begin.');
     }
@@ -2346,6 +2405,14 @@ export function ContinuousScanner({
 
     return () => {
       mountedRef.current = false;
+      if (bootTimerId !== null) {
+        clearTimeout(bootTimerId);
+        bootTimerId = null;
+      }
+      if (transientRetryTimerRef.current) {
+        clearTimeout(transientRetryTimerRef.current);
+        transientRetryTimerRef.current = null;
+      }
       if (activePermStatus && handlePermChange && typeof activePermStatus.removeEventListener === 'function') {
         activePermStatus.removeEventListener('change', handlePermChange);
       }
@@ -2893,7 +2960,21 @@ export function ContinuousScanner({
     permissionGrantedInSession: permissionGrantedSessionRef.current,
     permissionHint: permissionHintRef.current,
     dismissedInSession: permissionDismissedInSession,
+    isPermissionCheckingInitial,
   });
+
+  const isCameraGateResolved =
+    !isPermissionCheckingInitial &&
+    !showPermissionPopup &&
+    cameraState !== 'starting';
+
+  useEffect(() => {
+    onCameraPermissionStatus?.({
+      resolved: isCameraGateResolved,
+      gateOpen: showPermissionPopup,
+      cameraState,
+    });
+  }, [cameraState, isCameraGateResolved, onCameraPermissionStatus, showPermissionPopup]);
 
   const handleManualAllowCamera = useCallback(() => {
     voiceAnswerService.unlock();

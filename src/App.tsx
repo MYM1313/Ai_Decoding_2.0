@@ -54,10 +54,21 @@ import { DevDiagnosticsPanel } from './components/DevDiagnosticsPanel';
 import { SolvingTimer } from './components/SolvingTimer';
 import { ToastStack, type ToastMessage } from './components/Toast';
 import { CompanionPage } from './components/companion/CompanionPage';
+import { AudioPermissionGate } from './components/AudioPermissionGate';
+import {
+  readAudioPermissionPref,
+  readBrowserAutoplayPolicy,
+  readUserHasBeenActive,
+  resolveAudioGateMode,
+  saveAudioPermissionPref,
+  type AudioContextStateLike,
+  type AudioPermissionPref,
+} from './services/audio/audioPermission';
 import {
   shouldAutoSpeakResult,
   speakPracticeAnswer,
   voiceAnswerService,
+  type VoicePlaybackState,
 } from './services/audio/voiceAnswerService';
 import {
   clearCompanionSyncQueue,
@@ -215,6 +226,20 @@ export default function App() {
   });
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [scannerCancelEpoch, setScannerCancelEpoch] = useState(0);
+  const [cameraPermStatus, setCameraPermStatus] = useState<{
+    resolved: boolean;
+    gateOpen: boolean;
+  }>({ resolved: false, gateOpen: false });
+  const [voicePlaybackState, setVoicePlaybackState] = useState<VoicePlaybackState>(() =>
+    voiceAnswerService.getState()
+  );
+  const [audioContextProbeState, setAudioContextProbeState] =
+    useState<AudioContextStateLike>('unknown');
+  const [audioProbeSettled, setAudioProbeSettled] = useState(false);
+  const [audioPermissionPref, setAudioPermissionPref] = useState<AudioPermissionPref | null>(() =>
+    readAudioPermissionPref()
+  );
+  const [audioDismissedInSession, setAudioDismissedInSession] = useState(false);
 
   const historySeqRef = useRef(0);
   const manualAnalysisEpochRef = useRef(0);
@@ -318,13 +343,51 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return voiceAnswerService.subscribe(setVoicePlaybackState);
+  }, []);
+
+  useEffect(() => {
     if (view !== 'scanner') {
       manualAbortRef.current?.abort();
       manualAbortRef.current = null;
       manualAnalysisInFlightRef.current = false;
       voiceAnswerService.stop();
+      setCameraPermStatus({ resolved: false, gateOpen: false });
     }
   }, [view]);
+
+  useEffect(() => {
+    if (
+      view !== 'scanner' ||
+      !cameraPermStatus.resolved ||
+      cameraPermStatus.gateOpen
+    ) {
+      return;
+    }
+    if (voicePlaybackState.unlocked) {
+      setAudioContextProbeState('running');
+      setAudioProbeSettled(true);
+      return;
+    }
+    let active = true;
+    void voiceAnswerService.probeAudioContextState().then((probedState) => {
+      if (!active) return;
+      setAudioContextProbeState(probedState);
+      setAudioProbeSettled(true);
+      if (probedState === 'running') {
+        saveAudioPermissionPref('granted');
+        setAudioPermissionPref('granted');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    cameraPermStatus.gateOpen,
+    cameraPermStatus.resolved,
+    view,
+    voicePlaybackState.unlocked,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1258,6 +1321,35 @@ export default function App() {
       <main className={`flex-1 ${view === 'scanner' ? 'pb-0' : 'pb-20 md:pb-8'}`}>
         {view === 'scanner' && (
           <div className="w-full space-y-6">
+            <AudioPermissionGate
+              mode={
+                audioProbeSettled
+                  ? resolveAudioGateMode({
+                      supported: voicePlaybackState.supported,
+                      cameraResolved: cameraPermStatus.resolved,
+                      cameraGateOpen: cameraPermStatus.gateOpen,
+                      audioUnlockedInSession: voicePlaybackState.unlocked,
+                      hasUserActivation: readUserHasBeenActive(),
+                      audioContextState: audioContextProbeState,
+                      autoplayPolicy: readBrowserAutoplayPolicy(),
+                      persistedPref: audioPermissionPref,
+                      dismissedInSession: audioDismissedInSession,
+                    })
+                  : 'none'
+              }
+              onAllowAudio={() => {
+                voiceAnswerService.unlock();
+                saveAudioPermissionPref('granted');
+                setAudioPermissionPref('granted');
+                setAudioContextProbeState('running');
+                setAudioProbeSettled(true);
+                setAudioDismissedInSession(false);
+              }}
+              onDismiss={() => {
+                setAudioDismissedInSession(true);
+              }}
+            />
+
             {/* 1. Full-Width & Tall Full-Screen Camera Preview */}
             <ContinuousScanner
               settings={settings}
@@ -1277,6 +1369,13 @@ export default function App() {
               onDiagnosticsChange={(patch) =>
                 setDiagnostics((prev) => ({ ...prev, ...patch }))
               }
+              onCameraPermissionStatus={({ resolved, gateOpen }) => {
+                setCameraPermStatus((prev) =>
+                  prev.resolved === resolved && prev.gateOpen === gateOpen
+                    ? prev
+                    : { resolved, gateOpen }
+                );
+              }}
               onExit={() => changeView('home')}
             />
 
