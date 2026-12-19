@@ -1063,4 +1063,150 @@ test('explicit unlock() without event flushes blocked Q1 playback and sets unloc
   assert.equal(spoken.length, 2);
 });
 
+test('TTS 429 quota failure triggers cooldown so subsequent questions avoid repeated hanging TTS requests', async () => {
+  let ttsCalls = 0;
+  const ctrl = createVoiceAnswerController({
+    synth: {
+      speaking: false,
+      paused: false,
+      pending: false,
+      speak(u) {
+        u.onerror?.({ error: 'not-allowed' });
+      },
+      cancel() {},
+      pause() {},
+      resume() {},
+      getVoices() {
+        return [{ name: 'Samantha', lang: 'en-US', default: true, localService: true }];
+      },
+    },
+    createUtterance: (text) => ({
+      text,
+      lang: 'en-US',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    fetchTtsAudio: async () => {
+      ttsCalls += 1;
+      const err = new Error('429 Voice synthesis quota exceeded') as Error & { status?: number };
+      err.status = 429;
+      throw err;
+    },
+    createTtsPlayer: () => {
+      throw new Error('Should not create player when TTS fetch fails');
+    },
+    storage: null,
+    setTimeoutFn: ((fn: () => void) => {
+      fn();
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: (() => undefined) as typeof clearTimeout,
+  });
+
+  ctrl.speakPracticeAnswer(makeSampleResult(), {
+    trigger: 'auto',
+    submissionKey: 'quota-q1',
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ttsCalls, 1);
+  assert.equal(ctrl.getState().status, 'blocked');
+
+  const q2 = makeSampleResult({
+    id: 'q2-quota',
+    fingerprint: 'fp-q2-quota',
+    question: '2. Which planet is known as the Red Planet?',
+    correctOption: 'D',
+    answer: 'Mars',
+  });
+  ctrl.speakPracticeAnswer(q2, {
+    trigger: 'auto',
+    submissionKey: 'quota-q2',
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ttsCalls, 1);
+  assert.equal(ctrl.getState().status, 'blocked');
+});
+
+test('watchdog recovers wedged synth.speaking=true without onstart when cloud TTS is on cooldown', async () => {
+  let cancelCalls = 0;
+  let speakCalls = 0;
+  const timers: Array<() => void> = [];
+
+  const ctrl = createVoiceAnswerController({
+    synth: {
+      speaking: true,
+      paused: false,
+      pending: false,
+      speak(u) {
+        speakCalls += 1;
+        // Simulate wedged mobile TTS: never calls u.onstart or u.onend
+        void u;
+      },
+      cancel() {
+        cancelCalls += 1;
+      },
+      pause() {},
+      resume() {},
+      getVoices() {
+        return [{ name: 'Samantha', lang: 'en-US', default: true, localService: true }];
+      },
+    },
+    createUtterance: (text) => ({
+      text,
+      lang: 'en-US',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    fetchTtsAudio: async () => {
+      const err = new Error('429 Voice synthesis quota exceeded') as Error & { status?: number };
+      err.status = 429;
+      throw err;
+    },
+    createTtsPlayer: () => {
+      throw new Error('Should not play when TTS is 429');
+    },
+    storage: null,
+    startWatchdogMs: 50,
+    cancelSettleMs: 0,
+    setTimeoutFn: ((fn: () => void) => {
+      timers.push(fn);
+      return timers.length as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout,
+    clearTimeoutFn: (() => undefined) as typeof clearTimeout,
+  });
+
+  ctrl.speakPracticeAnswer(makeSampleResult({ id: 'q-wedge', fingerprint: 'fp-wedge' }), {
+    trigger: 'auto',
+    submissionKey: 'wedge-q1',
+  });
+
+  // Drain initial + grace watchdog timers
+  for (let i = 0; i < 12 && timers.length > 0; i += 1) {
+    const next = timers.shift();
+    next?.();
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  assert.ok(cancelCalls >= 1, 'should flush wedged speech queue via synth.cancel()');
+  assert.ok(speakCalls >= 1);
+  assert.notEqual(
+    ctrl.getState().status,
+    'playing',
+    'must not remain falsely stuck on playing when onstart never fired'
+  );
+  assert.equal(ctrl.getState().status, 'blocked');
+});
+
+
+
 

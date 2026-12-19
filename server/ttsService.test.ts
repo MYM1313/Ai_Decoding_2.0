@@ -59,3 +59,31 @@ test('executeTtsRequest surfaces clean error responses when synthesizer fails', 
   assert.equal(outcome.status, 503);
   assert.equal((outcome.body as { code: string }).code, 'TTS_NOT_CONFIGURED');
 });
+
+test('executeTtsRequest maps 429 quota exhaustion to TTS_QUOTA_EXCEEDED with Retry-After', async () => {
+  clearTtsCache();
+  const outcome = await executeTtsRequest({ text: 'Oxygen.' }, undefined, async () => {
+    const err = new Error('429 Rate limit exceeded (limit: 10 requests per day). Please retry in 2m30s') as Error & {
+      status?: number;
+      name: string;
+    };
+    err.status = 429;
+    err.name = 'RateLimitError';
+    throw err;
+  });
+  assert.equal(outcome.status, 429);
+  assert.equal((outcome.body as { code: string }).code, 'TTS_QUOTA_EXCEEDED');
+  assert.equal(outcome.headers?.['Retry-After'], '150');
+});
+
+test('executeTtsRequest maps SDK APIUserAbortError / TimeoutError to 504 TTS_TIMEOUT', async () => {
+  clearTtsCache();
+  const outcome = await executeTtsRequest({ text: 'Carbon.' }, undefined, async () => {
+    const err = new Error('Request aborted by client: AbortError: This operation was aborted');
+    err.name = 'APIUserAbortError';
+    throw err;
+  });
+  assert.equal(outcome.status, 504);
+  assert.equal((outcome.body as { code: string }).code, 'TTS_TIMEOUT');
+});
+

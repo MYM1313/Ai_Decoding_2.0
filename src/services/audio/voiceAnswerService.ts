@@ -315,6 +315,32 @@ function hasBrowserTtsPlaybackCapability(): boolean {
   return Boolean(getAudioContextConstructor() || typeof window.Audio === 'function');
 }
 
+class TtsFetchError extends Error {
+  readonly status?: number;
+  readonly code?: string;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, meta?: { status?: number; code?: string; retryAfterMs?: number }) {
+    super(message);
+    this.name = 'TtsFetchError';
+    this.status = meta?.status;
+    this.code = meta?.code;
+    this.retryAfterMs = meta?.retryAfterMs;
+  }
+}
+
+function parseRetryAfterHeaderMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(60 * 60 * 1000, Math.round(sec * 1000));
+  }
+  return undefined;
+}
+
+const CLIENT_TTS_TIMEOUT_MS = 9500;
+
 async function fetchServerTtsAudio(
   text: string,
   signal?: AbortSignal
@@ -322,25 +348,74 @@ async function fetchServerTtsAudio(
   const cleanText = text.trim();
   if (!cleanText || typeof fetch !== 'function') return null;
 
-  const response = await fetch('/api/tts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: cleanText, voice: 'Kore' }),
-    signal,
-  });
+  const controller = new AbortController();
+  let timedOutLocally = false;
+  const timer = setTimeout(() => {
+    timedOutLocally = true;
+    controller.abort();
+  }, CLIENT_TTS_TIMEOUT_MS);
+  const onCallerAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
 
-  if (!response.ok) {
-    throw new Error(`TTS endpoint failed with HTTP ${response.status}`);
+  try {
+    const response = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: cleanText, voice: 'Kore' }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      let errCode: string | undefined;
+      let errMsg = `TTS endpoint failed with HTTP ${response.status}`;
+      try {
+        const errBody = (await response.json()) as { code?: unknown; error?: unknown };
+        if (typeof errBody?.code === 'string') errCode = errBody.code;
+        if (typeof errBody?.error === 'string' && errBody.error.trim()) errMsg = errBody.error.trim();
+      } catch {
+        // Keep generic HTTP error message
+      }
+      throw new TtsFetchError(errMsg, {
+        status: response.status,
+        code: errCode,
+        retryAfterMs: parseRetryAfterHeaderMs(response.headers?.get?.('Retry-After') ?? null),
+      });
+    }
+    const data = (await response.json()) as Partial<TtsAudioAsset>;
+    if (!data?.audioBase64 || typeof data.audioBase64 !== 'string') {
+      throw new TtsFetchError('TTS endpoint returned invalid audio payload', {
+        status: response.status,
+        code: 'TTS_INVALID_PAYLOAD',
+      });
+    }
+    return {
+      audioBase64: data.audioBase64,
+      mimeType: typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : 'audio/wav',
+      voice: typeof data.voice === 'string' ? data.voice : 'Kore',
+    };
+  } catch (err: unknown) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (timedOutLocally) {
+      throw new TtsFetchError('TTS request timed out.', {
+        status: 504,
+        code: 'TTS_TIMEOUT',
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onCallerAbort);
+    }
   }
-  const data = (await response.json()) as Partial<TtsAudioAsset>;
-  if (!data?.audioBase64 || typeof data.audioBase64 !== 'string') {
-    throw new Error('TTS endpoint returned invalid audio payload');
-  }
-  return {
-    audioBase64: data.audioBase64,
-    mimeType: typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : 'audio/wav',
-    voice: typeof data.voice === 'string' ? data.voice : 'Kore',
-  };
 }
 
 function createWebAudioOrElementPlayer(
@@ -779,6 +854,42 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
   let tokensOverAnnounced = false;
   let audioUnlocked = false;
   let synthPrimedInGesture = false;
+  let synthPrimerActive = false;
+  let synthPrimerCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+  let synthBlockedInSession = false;
+  let ttsCooldownUntilMs = 0;
+
+  const clearSynthPrimerTimer = () => {
+    if (synthPrimerCleanupTimer !== null) {
+      clearTimer(synthPrimerCleanupTimer);
+      synthPrimerCleanupTimer = null;
+    }
+  };
+
+  const isTtsFallbackAvailable = (): boolean =>
+    ttsFallbackEnabled && Date.now() >= ttsCooldownUntilMs;
+
+  const recordTtsFailureCooldown = (err: unknown) => {
+    const typed = err as { status?: number; code?: string; retryAfterMs?: number; message?: string };
+    const msg = typeof typed?.message === 'string' ? typed.message : '';
+    const isQuota =
+      typed?.status === 429 ||
+      typed?.code === 'TTS_QUOTA_EXCEEDED' ||
+      /\b429\b|quota|rate\s*limit/i.test(msg);
+    if (isQuota) {
+      const waitMs =
+        typeof typed?.retryAfterMs === 'number' && typed.retryAfterMs > 0
+          ? typed.retryAfterMs
+          : 10 * 60 * 1000;
+      ttsCooldownUntilMs = Math.max(ttsCooldownUntilMs, Date.now() + waitMs);
+      return;
+    }
+    if (typed?.status === 503 || typed?.code === 'TTS_NOT_CONFIGURED') {
+      ttsCooldownUntilMs = Math.max(ttsCooldownUntilMs, Date.now() + 5 * 60 * 1000);
+      return;
+    }
+    ttsCooldownUntilMs = Math.max(ttsCooldownUntilMs, Date.now() + 60 * 1000);
+  };
   let pendingBlockedPlayback: {
     plan: SpokenAnswerPlan;
     submissionKey: string | null;
@@ -1101,7 +1212,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     token: number,
     reason: string
   ): Promise<boolean> => {
-    if (!ttsFallbackEnabled || !fetchTtsAudio || !createTtsPlayer || !activePlan) {
+    if (!isTtsFallbackAvailable() || !fetchTtsAudio || !createTtsPlayer || !activePlan) {
       return false;
     }
     if (token !== sessionToken) return false;
@@ -1144,30 +1255,70 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     });
 
     try {
-      const allAssets = await Promise.all(
-        segments.map((seg) => getCachedOrFetchTtsSegment(seg.text, abortCtrl.signal))
+      const firstAsset = await getCachedOrFetchTtsSegment(
+        segments[startIndex].text,
+        abortCtrl.signal
       );
       if (token !== sessionToken || abortCtrl.signal.aborted) {
         return false;
       }
+      if (!firstAsset) {
+        throw new Error('Missing audio output for first answer segment');
+      }
+      const tailAssets =
+        startIndex + 1 < segments.length
+          ? await Promise.all(
+              segments
+                .slice(startIndex + 1)
+                .map((seg) => getCachedOrFetchTtsSegment(seg.text, abortCtrl.signal))
+            )
+          : [];
+      if (token !== sessionToken || abortCtrl.signal.aborted) {
+        return false;
+      }
       activeTtsAbort = null;
-      const validAssets = allAssets.filter((a): a is TtsAudioAsset => Boolean(a));
-      if (validAssets.length !== segments.length) {
+      const validTail = tailAssets.filter((a): a is TtsAudioAsset => Boolean(a));
+      if (validTail.length !== tailAssets.length) {
         throw new Error('Missing audio output for one or more answer segments');
       }
-      activeTtsSegmentAssets = validAssets;
-      void playTtsSegmentAt(startIndex, token, validAssets);
+      const allAssets = new Array<TtsAudioAsset>(startIndex);
+      allAssets[startIndex] = firstAsset;
+      for (let i = 0; i < validTail.length; i += 1) {
+        allAssets[startIndex + 1 + i] = validTail[i];
+      }
+      activeTtsSegmentAssets = allAssets;
+      void playTtsSegmentAt(startIndex, token, allAssets);
       return true;
     } catch (err: unknown) {
       if (token !== sessionToken || abortCtrl.signal.aborted) {
         return false;
       }
       activeTtsAbort = null;
+      recordTtsFailureCooldown(err);
       logAudioError(
         'GeminiTtsError',
         err instanceof Error ? err.message : 'TTS audio fetch failed',
         { stage: 'gemini-tts' }
       );
+      if (synthSupported && safeGetVoices().length > 0 && !synthBlockedInSession && reason !== 'synth-not-allowed') {
+        emit({
+          status: 'playing',
+          engine: 'browser',
+          voiceName: currentVoice?.name ?? null,
+          errorMessage: null,
+        });
+        speakSegmentAt(startIndex, token, 'default');
+        return true;
+      }
+      if (synthSupported && synthBlockedInSession && activePlan) {
+        pendingBlockedPlayback = { plan: activePlan, submissionKey: state.submissionKey };
+        emit({
+          status: 'blocked',
+          engine: 'browser',
+          errorMessage: 'Tap Play Audio to hear the answer with your device voice.',
+        });
+        return false;
+      }
       emit({
         status: 'error',
         engine: 'gemini-tts',
@@ -1246,9 +1397,9 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       return;
     }
 
-    // If browser reports zero SpeechSynthesis voices and remote Gemini TTS is enabled,
+    // If browser reports zero SpeechSynthesis voices and remote Gemini TTS is available,
     // use Gemini TTS immediately instead of waiting on a broken local speech daemon.
-    if (ttsFallbackEnabled && safeGetVoices().length === 0) {
+    if (isTtsFallbackAvailable() && safeGetVoices().length === 0) {
       void startTtsFallbackPlayback(index, token, 'zero-browser-voices');
       return;
     }
@@ -1268,10 +1419,12 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     utterance.volume = state.muted ? 0 : state.volume;
 
     let handledTerminalEvent = false;
+    let didReceiveStartEvent = false;
     let pendingWatchdogChecks = 0;
 
     utterance.onstart = () => {
       if (token !== sessionToken || activeUtterance !== utterance) return;
+      didReceiveStartEvent = true;
       clearStartWatchdog();
       audioUnlocked = true;
       if (!state.unlocked) {
@@ -1382,7 +1535,8 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       });
 
       if (errCode === 'not-allowed') {
-        if (ttsFallbackEnabled) {
+        synthBlockedInSession = true;
+        if (isTtsFallbackAvailable()) {
           void startTtsFallbackPlayback(index, token, 'synth-not-allowed');
           return;
         }
@@ -1423,7 +1577,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         }
       }
 
-      if (ttsFallbackEnabled) {
+      if (isTtsFallbackAvailable()) {
         void startTtsFallbackPlayback(index, token, `synth-${errCode}`);
         return;
       }
@@ -1474,19 +1628,25 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       clearStartWatchdog();
       startWatchdogTimerId = setTimer(() => {
         startWatchdogTimerId = null;
-        if (handledTerminalEvent || token !== sessionToken || activeUtterance !== utterance) {
+        if (
+          handledTerminalEvent ||
+          didReceiveStartEvent ||
+          token !== sessionToken ||
+          activeUtterance !== utterance
+        ) {
           return;
         }
-        // If the browser is actively speaking or paused, nudge resume instead of interrupting
+        // Give cold-start/resuming/speaking OS engines up to 2 grace checks before flushing.
+        // Without re-arming, a wedged primer or silent speaking=true state leaves the UI
+        // stuck on "Speaking answer" forever until the user clicks Stop + Replay.
         if (synth.paused) {
           ensureSynthResumed();
-          return;
-        }
-        if (synth.speaking) {
-          return;
-        }
-        // Give cold-start OS speech engines up to 2 grace checks while queued (synth.pending)
-        if (synth.pending && pendingWatchdogChecks < 2) {
+          if (pendingWatchdogChecks < 2) {
+            pendingWatchdogChecks += 1;
+            armStartWatchdog();
+            return;
+          }
+        } else if ((synth.speaking || synth.pending) && pendingWatchdogChecks < 2) {
           pendingWatchdogChecks += 1;
           armStartWatchdog();
           return;
@@ -1498,7 +1658,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         } catch {
           // Ignore cancel error during stall recovery
         }
-        if (ttsFallbackEnabled) {
+        if (isTtsFallbackAvailable()) {
           void startTtsFallbackPlayback(index, token, 'synth-watchdog-stall');
           return;
         }
@@ -1517,7 +1677,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
         emit({
           status: 'blocked',
           errorMessage:
-            'Tap anywhere on the page or press Play Audio to enable voice answers.',
+            'Tap Play Audio to hear this answer. Next answers will play automatically.',
         });
       }, startWatchdogMs);
     };
@@ -1528,7 +1688,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       armStartWatchdog();
     } catch {
       detachActiveUtterance();
-      if (ttsFallbackEnabled) {
+      if (isTtsFallbackAvailable()) {
         void startTtsFallbackPlayback(index, token, 'synth-speak-threw');
         return;
       }
@@ -1549,6 +1709,15 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     options?: { skipSettleDelay?: boolean; preferTts?: boolean }
   ): SpeakPracticeResultOutcome => {
     const didCancel = cancelHardwareSpeech('new-playback');
+    clearSynthPrimerTimer();
+    if (synthPrimerActive) {
+      synthPrimerActive = false;
+      try {
+        synth?.cancel();
+      } catch {
+        // Ignore primer cancel error
+      }
+    }
     pendingBlockedPlayback = null;
     pendingVoicesRetry = null;
     activePlan = plan;
@@ -1595,19 +1764,13 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       typeof navigator !== 'undefined' &&
       Boolean(navigator.userActivation && !navigator.userActivation.hasBeenActive) &&
       webAudioContextRunning;
-    const preferUnlockedWebAudioOverUnprimedSynth =
-      ttsFallbackEnabled &&
-      webAudioContextRunning &&
-      !synthPrimedInGesture &&
-      deps.synth === undefined;
-
     const shouldUseTtsDirectly =
-      ttsFallbackEnabled &&
+      isTtsFallbackAvailable() &&
       (options?.preferTts ||
         !synthSupported ||
         safeGetVoices().length === 0 ||
         webAudioReadyWithoutGesture ||
-        preferUnlockedWebAudioOverUnprimedSynth);
+        synthBlockedInSession);
 
     if (shouldUseTtsDirectly) {
       const reason = options?.preferTts
@@ -1618,7 +1781,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
             ? 'zero-browser-voices'
             : webAudioReadyWithoutGesture
               ? 'pre-gesture-web-audio'
-              : 'unlocked-web-audio-preferred';
+              : 'synth-blocked-session';
       emit({ submissionKey });
       void startTtsFallbackPlayback(0, token, reason);
       return { started: true };
@@ -1692,14 +1855,37 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       return;
     }
     try {
+      clearSynthPrimerTimer();
       const primer = createUtterance(' ');
       primer.volume = 0;
       primer.rate = 1;
       primer.lang = 'en-US';
+      primer.onend = () => {
+        synthPrimerActive = false;
+        clearSynthPrimerTimer();
+      };
+      primer.onerror = () => {
+        synthPrimerActive = false;
+        clearSynthPrimerTimer();
+      };
+      synthPrimerActive = true;
       synth.speak(primer);
       synthPrimedInGesture = true;
+      // Ensure a silent primer can never stay wedged in mobile Chrome/Safari's speech queue
+      // and block the very first scanned answer.
+      synthPrimerCleanupTimer = setTimer(() => {
+        synthPrimerCleanupTimer = null;
+        if (synthPrimerActive && !activeUtterance && (synth.speaking || synth.pending)) {
+          synthPrimerActive = false;
+          try {
+            synth.cancel();
+          } catch {
+            // Ignore primer cleanup error
+          }
+        }
+      }, 250);
     } catch {
-      // Ignore primer failure — Gemini TTS Web Audio path handles playback automatically
+      synthPrimerActive = false;
     }
   };
 
@@ -1713,6 +1899,10 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
     }
 
     const ctxState = tryUnlockWebAudio();
+    if (synthBlockedInSession) {
+      synthBlockedInSession = false;
+      synthPrimedInGesture = false;
+    }
     tryPrimeSpeechSynthesis();
 
     refreshVoiceList();
@@ -1727,7 +1917,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
       }
       startPlanPlayback(blocked.plan, blocked.submissionKey, {
         skipSettleDelay: true,
-        preferTts: blocked.preferTts,
+        preferTts: Boolean(blocked.preferTts && isTtsFallbackAvailable()),
       });
       return;
     }
@@ -1820,6 +2010,7 @@ export function createVoiceAnswerController(deps: VoiceServiceDeps = {}) {
 
     if (trigger === 'manual') {
       failedVoiceNames.clear();
+      synthBlockedInSession = false;
       refreshVoiceList();
       tryUnlockWebAudio();
     }

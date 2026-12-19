@@ -30,7 +30,7 @@ const STATUS_LABELS: Record<VoicePlaybackStatus, string> = {
   paused: 'Paused',
   stopped: 'Stopped',
   completed: 'Finished speaking',
-  blocked: 'Tap to enable audio',
+  blocked: 'Tap Play to listen',
   unavailable: 'Voice unavailable',
   error: 'Playback error',
   skipped: 'Auto-audio skipped',
@@ -81,8 +81,8 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
   const isLoading = status === 'loading';
   const isPlaying = status === 'playing';
   const isPaused = status === 'paused';
-  const isIssue =
-    status === 'blocked' || status === 'unavailable' || status === 'error' || status === 'skipped';
+  const isBlocked = status === 'blocked';
+  const isIssue = status === 'unavailable' || status === 'error' || status === 'skipped';
   const hasSpeakableText = manualPlan.eligible && manualPlan.segments.length > 0;
   const canReplay = voiceState.supported && hasSpeakableText;
 
@@ -121,9 +121,11 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
             className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
               isPlaying || isLoading
                 ? 'border-[#6D5DFB]/40 bg-[#6D5DFB] text-white'
-                : isIssue
-                  ? 'border-amber-300 bg-amber-50 text-amber-700'
-                  : 'border-[#E5E7EB] bg-white text-[#171717]'
+                : isBlocked
+                  ? 'border-[#6D5DFB]/30 bg-[#F3F1FE] text-[#6D5DFB]'
+                  : isIssue
+                    ? 'border-amber-300 bg-amber-50 text-amber-700'
+                    : 'border-[#E5E7EB] bg-white text-[#171717]'
             }`}
           >
             {isLoading ? (
@@ -142,7 +144,7 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
               <span
                 data-testid="voice-status-text"
                 className={`font-semibold ${
-                  isPlaying || isLoading
+                  isPlaying || isLoading || isBlocked
                     ? 'text-[#6D5DFB]'
                     : isIssue
                       ? 'text-amber-800'
@@ -370,9 +372,11 @@ export function VoiceAnswerPanel({ result }: VoiceAnswerPanelProps) {
           role={status === 'error' || localReplayError ? 'alert' : 'status'}
           data-testid="voice-error-banner"
           className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
-            status === 'unavailable' || status === 'skipped'
-              ? 'border-[#E5E7EB] bg-white text-[#52525B]'
-              : 'border-amber-200 bg-amber-50 text-amber-900'
+            isBlocked
+              ? 'border-[#6D5DFB]/25 bg-[#F3F1FE] text-[#171717]'
+              : status === 'unavailable' || status === 'skipped'
+                ? 'border-[#E5E7EB] bg-white text-[#52525B]'
+                : 'border-amber-200 bg-amber-50 text-amber-900'
           }`}
         >
           <span className="leading-snug">{displayError}</span>
