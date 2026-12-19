@@ -85,6 +85,79 @@ export function computeSmartQuestionCropRect(params: {
   return { sx, sy, sw, sh };
 }
 
+/**
+ * Returns true when the configured scan region covers the entire camera frame.
+ */
+export function isFullFrameScanRegion(region: ScanRegion | undefined | null): boolean {
+  if (!region) return true;
+  const x = Number.isFinite(region.x) ? region.x : 0;
+  const y = Number.isFinite(region.y) ? region.y : 0;
+  const w = Number.isFinite(region.width) ? region.width : 1;
+  const h = Number.isFinite(region.height) ? region.height : 1;
+  return x <= 0.01 && y <= 0.01 && w >= 0.98 && h >= 0.98;
+}
+
+/**
+ * Selects the capture objectFit mapping so unzoomed full-frame scans always capture
+ * 100% of the camera sensor in both portrait and landscape orientations without
+ * slicing off top/bottom or side text.
+ */
+export function resolveEffectiveCaptureObjectFit(params: {
+  scanRegion: ScanRegion | undefined | null;
+  digitalZoom: number;
+}): 'contain' | 'cover' {
+  const zoomed = Number.isFinite(params.digitalZoom) && params.digitalZoom > 1.01;
+  if (!zoomed && isFullFrameScanRegion(params.scanRegion)) {
+    return 'contain';
+  }
+  return 'cover';
+}
+
+/**
+ * Guards smart OCR focus-box cropping so partial, blurry, low-confidence, or
+ * landscape-missed OCR detections NEVER slice off real question/option pixels
+ * before sending the frame to Vision AI.
+ */
+export function shouldApplySmartFocusCrop(
+  parsed:
+    | {
+        isValidPracticeQuestion?: boolean;
+        isIncomplete?: boolean;
+        isUncertain?: boolean;
+        options?: string[];
+        confidence?: number;
+        questionFocusBox?: NormalizedBoundingBox;
+      }
+    | null
+    | undefined,
+  sourceWidth: number,
+  sourceHeight: number
+): boolean {
+  if (!parsed?.questionFocusBox) return false;
+  if (!parsed.isValidPracticeQuestion || parsed.isIncomplete || parsed.isUncertain) return false;
+  if ((parsed.options?.length ?? 0) < 2) return false;
+  if ((parsed.confidence ?? 0) < 0.72) return false;
+
+  const box = parsed.questionFocusBox;
+  if (
+    !Number.isFinite(box.width) ||
+    !Number.isFinite(box.height) ||
+    box.width < 0.18 ||
+    box.height < 0.14
+  ) {
+    return false;
+  }
+
+  // On horizontal/landscape frames, OCR often detects only one column or line;
+  // avoid tight cropping unless the detected box spans a substantial share of the frame.
+  const isLandscapeFrame = sourceWidth > sourceHeight * 1.15;
+  if (isLandscapeFrame && (box.width < 0.52 || box.height < 0.28)) {
+    return false;
+  }
+
+  return true;
+}
+
 export type FrameVisibilityStatus =
   | 'clear'
   | 'slight-blur'

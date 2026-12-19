@@ -4,8 +4,11 @@ import {
   clampScanRegion,
   classifyFrameVisibility,
   computeSmartQuestionCropRect,
+  isFullFrameScanRegion,
   mapScanRegionToSourceRect,
   preprocessRgbaForOcr,
+  resolveEffectiveCaptureObjectFit,
+  shouldApplySmartFocusCrop,
 } from './scanGeometry';
 
 test('clampScanRegion enforces bounds and minimum usable size', () => {
@@ -149,3 +152,88 @@ test('computeSmartQuestionCropRect isolates cluttered question cluster with safe
   });
   assert.equal(sliver, null);
 });
+
+test('resolveEffectiveCaptureObjectFit captures full uncropped sensor frame in portrait and landscape when unzoomed', () => {
+  const full = { x: 0, y: 0, width: 1, height: 1 };
+  assert.equal(isFullFrameScanRegion(full), true);
+  assert.equal(
+    resolveEffectiveCaptureObjectFit({ scanRegion: full, digitalZoom: 1 }),
+    'contain'
+  );
+
+  // Horizontal mobile viewport (844x390) with 4:3 sensor (1280x960) loses ZERO pixels with contain
+  const containFull = mapScanRegionToSourceRect({
+    sourceWidth: 1280,
+    sourceHeight: 960,
+    viewportWidth: 844,
+    viewportHeight: 390,
+    objectFit: 'contain',
+    region: full,
+  });
+  assert.deepEqual(containFull, { sx: 0, sy: 0, sw: 1280, sh: 960 });
+
+  // Custom crop or digital zoom switches to cover so preview matches zoomed slice
+  assert.equal(
+    resolveEffectiveCaptureObjectFit({ scanRegion: full, digitalZoom: 1.5 }),
+    'cover'
+  );
+  assert.equal(
+    resolveEffectiveCaptureObjectFit({
+      scanRegion: { x: 0.1, y: 0.1, width: 0.6, height: 0.6 },
+      digitalZoom: 1,
+    }),
+    'cover'
+  );
+});
+
+test('shouldApplySmartFocusCrop blocks risky crops on incomplete, blurry, low-confidence, or narrow landscape OCR boxes', () => {
+  // Incomplete or uncertain OCR must NEVER clip the image sent to Vision AI
+  assert.equal(
+    shouldApplySmartFocusCrop(
+      {
+        isValidPracticeQuestion: true,
+        isIncomplete: true,
+        isUncertain: false,
+        options: ['A. 1', 'B. 2'],
+        confidence: 0.9,
+        questionFocusBox: { x: 0.1, y: 0.1, width: 0.6, height: 0.5 },
+      },
+      1280,
+      720
+    ),
+    false
+  );
+  // Narrow OCR box on landscape frame likely missed options/columns -> do NOT crop
+  assert.equal(
+    shouldApplySmartFocusCrop(
+      {
+        isValidPracticeQuestion: true,
+        isIncomplete: false,
+        isUncertain: false,
+        options: ['A. 1', 'B. 2', 'C. 3', 'D. 4'],
+        confidence: 0.85,
+        questionFocusBox: { x: 0.1, y: 0.2, width: 0.35, height: 0.5 },
+      },
+      1280,
+      720
+    ),
+    false
+  );
+  // High-confidence complete wide detection on landscape frame is safe to crop
+  assert.equal(
+    shouldApplySmartFocusCrop(
+      {
+        isValidPracticeQuestion: true,
+        isIncomplete: false,
+        isUncertain: false,
+        options: ['A. 1', 'B. 2', 'C. 3', 'D. 4'],
+        confidence: 0.88,
+        questionFocusBox: { x: 0.08, y: 0.18, width: 0.72, height: 0.55 },
+      },
+      1280,
+      720
+    ),
+    true
+  );
+});
+

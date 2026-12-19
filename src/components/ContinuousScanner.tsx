@@ -39,6 +39,10 @@ import {
   sampleVideoSignature,
   type VisionJpegCapture,
 } from '../services/vision/frameProcessor';
+import {
+  resolveEffectiveCaptureObjectFit,
+  shouldApplySmartFocusCrop,
+} from '../services/vision/scanGeometry';
 import { LocalVisionPipeline } from '../services/vision/localVisionPipeline';
 import { voiceAnswerService } from '../services/audio/voiceAnswerService';
 import {
@@ -288,6 +292,9 @@ export function ContinuousScanner({
   const [permissionDismissedInSession, setPermissionDismissedInSession] = useState(false);
   const [lastPermissionCheckText, setLastPermissionCheckText] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [isLandscapeViewport, setIsLandscapeViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth > window.innerHeight : false
+  );
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [videoDimensions, setVideoDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -873,12 +880,7 @@ export function ContinuousScanner({
 
       const isLocallyUnreadable =
         !useTextOnly &&
-        (!visionCapture ||
-          visionCapture.isBlankFrame ||
-          !visionCapture.base64 ||
-          (triggerSource === 'auto-pick' &&
-            visionCapture.visibilityStatus === 'fog-or-severe-blur' &&
-            !(parsed?.isValidPracticeQuestion && parsed.confidence >= 0.70)));
+        (!visionCapture || visionCapture.isBlankFrame || !visionCapture.base64);
 
       if (isLocallyUnreadable) {
         const vis = visionCapture?.visibilityStatus ?? 'blank';
@@ -1117,14 +1119,14 @@ export function ContinuousScanner({
           }
         }
 
-        // For manual/upload calls only: if OCR-text call returned no question while a cropped image is ready, verify Vision once.
-        // Auto-pick stays strictly 1 AI request per question.
+        // If an OCR-text call returned no question, incomplete, or N/A while an image capture is ready,
+        // automatically upgrade ONCE to Vision AI (works in both vertical and horizontal orientations).
         if (
-          triggerSource !== 'auto-pick' &&
           useTextOnly &&
           usedMode === 'ocr-text' &&
           (!apiRes.data.hasQuestion ||
             !apiRes.data.question ||
+            apiRes.data.correctOption === 'N/A' ||
             (mode === 'smart-hybrid' && apiRes.data.isIncomplete)) &&
           canFallbackToVision
         ) {
@@ -1195,13 +1197,15 @@ export function ContinuousScanner({
           .join(' ')
           .trim();
 
-        const solvedFromImage =
-          usedMode === 'vision-crop' &&
+        const solvedCleanlyByAi =
+          apiRes.data.hasQuestion &&
           !apiRes.data.isIncomplete &&
           !apiRes.data.verification?.abstained &&
           Boolean((apiRes.data.answer ?? '').trim()) &&
-          !/^(?:no question detected|unable to determine)/i.test((apiRes.data.answer ?? '').trim());
-        const resolvedIsIncomplete = solvedFromImage
+          !/^(?:no question detected|unable to determine|your question is not visible)/i.test(
+            (apiRes.data.answer ?? '').trim()
+          );
+        const resolvedIsIncomplete = solvedCleanlyByAi
           ? false
           : apiRes.data.isIncomplete || Boolean(parsed?.isIncomplete);
 
@@ -1412,6 +1416,12 @@ export function ContinuousScanner({
       const currentSettings = settingsRef.current;
       const mode = currentSettings.analysisMode ?? 'smart-hybrid';
 
+      const captureObjectFit = resolveEffectiveCaptureObjectFit({
+        scanRegion: currentSettings.scanRegion,
+        digitalZoom: digitalZoomScaleRef.current,
+      });
+      const isLandscapeSensor = video.videoWidth > video.videoHeight * 1.15;
+
       // Snapshot the frame signature synchronously alongside captureJpegForVision so async
       // OCR/AI latency never locks a newer question that enters the frame mid-request.
       const captureSignature =
@@ -1419,13 +1429,16 @@ export function ContinuousScanner({
         sampleVideoSignature(
           video,
           currentSettings.scanRegion,
-          'cover',
+          captureObjectFit,
           digitalZoomScaleRef.current
         );
 
-      // Capture cropped JPEG synchronously before async OCR so the exact frame matches
+      // Capture full uncropped JPEG when unzoomed full-frame so horizontal and vertical shots
+      // never lose top/bottom/side lines or options.
       let visionCapture: VisionJpegCapture | null = null;
-      const visionMaxDim = Math.min(currentSettings.imageMaxDimension, 1280);
+      const visionMaxDim = isLandscapeSensor
+        ? Math.max(Math.min(currentSettings.imageMaxDimension, 1440), 1280)
+        : Math.min(currentSettings.imageMaxDimension, 1280);
       const ocrMaxDim = Math.max(
         1280,
         Math.min(1600, currentSettings.imageMaxDimension >= 1024 ? 1440 : 1280)
@@ -1439,7 +1452,7 @@ export function ContinuousScanner({
           0.85,
           {
             scanRegion: currentSettings.scanRegion,
-            objectFit: 'cover',
+            objectFit: captureObjectFit,
             viewportWidth: video.clientWidth,
             viewportHeight: video.clientHeight,
             digitalZoom: digitalZoomScaleRef.current,
@@ -1452,10 +1465,7 @@ export function ContinuousScanner({
         return;
       }
 
-      const skipOcrBecauseUnreadable =
-        visionCapture.isBlankFrame ||
-        (triggerSource === 'auto-pick' &&
-          visionCapture.visibilityStatus === 'fog-or-severe-blur');
+      const skipOcrBecauseUnreadable = visionCapture.isBlankFrame;
 
       let parsed: ParsedMcqQuestion | null = null;
       let ocrDurationMs: number | undefined;
@@ -1471,7 +1481,7 @@ export function ContinuousScanner({
             maxDimension: ocrMaxDim,
             minConfidence: currentSettings.minOcrConfidence,
             scanRegion: currentSettings.scanRegion,
-            objectFit: 'cover',
+            objectFit: captureObjectFit,
             digitalZoom: digitalZoomScaleRef.current,
           });
 
@@ -1495,10 +1505,13 @@ export function ContinuousScanner({
         }
       }
 
-      if (visionCapture && parsed?.questionFocusBox) {
+      if (
+        visionCapture &&
+        shouldApplySmartFocusCrop(parsed, visionCapture.width, visionCapture.height)
+      ) {
         visionCapture = await cropVisionCaptureByFocusBox(
           visionCapture,
-          parsed.questionFocusBox,
+          parsed!.questionFocusBox,
           Math.max(1024, visionMaxDim)
         );
       }
@@ -1529,7 +1542,7 @@ export function ContinuousScanner({
       viewportHeight: rect.height,
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
-      objectFit: 'cover',
+      objectFit: rect.width > rect.height ? 'contain' : 'cover',
       digitalZoom: digitalZoomScaleRef.current,
     });
 
@@ -2536,6 +2549,31 @@ export function ContinuousScanner({
     updateDiag,
   ]);
 
+  const updateDiagRef = useRef(updateDiag);
+  updateDiagRef.current = updateDiag;
+
+  useEffect(() => {
+    const syncOrientation = () => {
+      const nextLandscape = window.innerWidth > window.innerHeight;
+      setIsLandscapeViewport((prev) => (prev === nextLandscape ? prev : nextLandscape));
+      const v = videoRef.current;
+      if (v && v.videoWidth > 16 && v.videoHeight > 16) {
+        setVideoDimensions((prev) =>
+          prev.w === v.videoWidth && prev.h === v.videoHeight
+            ? prev
+            : { w: v.videoWidth, h: v.videoHeight }
+        );
+        updateDiagRef.current({ videoResolution: `${v.videoWidth}x${v.videoHeight}` });
+      }
+    };
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', syncOrientation);
+    return () => {
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', syncOrientation);
+    };
+  }, []);
+
   const handleStopOrStartCamera = () => {
     // Continuous non-stop operation: camera cannot be paused or stopped
     void startCameraStream({ forceRestart: true });
@@ -2560,7 +2598,7 @@ export function ContinuousScanner({
         viewportHeight: rect.height,
         videoWidth: video?.videoWidth ?? 0,
         videoHeight: video?.videoHeight ?? 0,
-        objectFit: 'cover',
+        objectFit: rect.width > rect.height ? 'contain' : 'cover',
         digitalZoom: digitalZoomScaleRef.current,
       });
 
@@ -2824,10 +2862,10 @@ export function ContinuousScanner({
         }
       }
 
-      if (parsed?.questionFocusBox) {
+      if (shouldApplySmartFocusCrop(parsed, visionCapture.width, visionCapture.height)) {
         visionCapture = await cropVisionCaptureByFocusBox(
           visionCapture,
-          parsed.questionFocusBox,
+          parsed!.questionFocusBox,
           Math.max(1024, uploadVisionMaxDim)
         );
         if (!mountedRef.current) return;
@@ -2939,7 +2977,8 @@ export function ContinuousScanner({
       <div
         ref={viewportContainerRef}
         onPointerUp={handlePreviewPointerUp}
-        className="continuous-scanner-video relative w-full h-[84dvh] sm:h-[86dvh] lg:h-[88dvh] portrait:h-[90dvh] min-h-[420px] portrait:min-h-[640px] lg:min-h-[660px] bg-[#111827] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
+        data-orientation={isLandscapeViewport ? 'landscape' : 'portrait'}
+        className="continuous-scanner-video relative w-full h-[84dvh] sm:h-[86dvh] lg:h-[88dvh] portrait:h-[90dvh] landscape:h-[90dvh] min-h-[420px] portrait:min-h-[640px] landscape:min-h-[280px] lg:min-h-[660px] bg-[#111827] flex items-center justify-center overflow-hidden cursor-crosshair touch-manipulation select-none"
       >
         <video
           ref={videoRef}
@@ -2961,7 +3000,7 @@ export function ContinuousScanner({
             transformOrigin: 'center center',
           }}
           aria-label="Continuous practice scanner live camera preview"
-          className={`w-full h-full object-cover bg-[#111827] will-change-transform transition-transform ${
+          className={`w-full h-full object-cover landscape:object-contain bg-[#111827] will-change-transform transition-transform ${
             isScrubbingZoom ? 'duration-0' : 'duration-200 ease-out'
           } ${isLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
         />
